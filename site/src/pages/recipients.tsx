@@ -133,6 +133,7 @@ export function RecipientPage() {
               <Th>Award</Th>
               <Th>Award Amount</Th>
               <Th>Total Outlays</Th>
+              <Th>Awarding office</Th>
               <Th>FY</Th>
               <Th>Place</Th>
             </tr>
@@ -148,6 +149,7 @@ export function RecipientPage() {
                 </Td>
                 <Td>{formatUsd(award.award_amount)}</Td>
                 <Td>{formatUsd(award.total_outlays)}</Td>
+                <Td>{String(award.awarding_office ?? "—")}</Td>
                 <Td>{award.fiscal_year ? String(award.fiscal_year) : "—"}</Td>
                 <Td>{String(award.place_country_name ?? "—")}</Td>
               </tr>
@@ -155,7 +157,14 @@ export function RecipientPage() {
           </tbody>
         </Table>
       </section>
-      <SubawardList title="Subawards under these prime awards" rows={profile.outgoing} />
+      <SubawardList
+        title="Subawards under these prime awards"
+        rows={profile.outgoing}
+        rawAmount={profile.outgoingTotals.raw_amount}
+        dedupedAmount={profile.outgoingTotals.deduped_amount}
+        rawLines={profile.outgoingTotals.raw_lines}
+        dedupedLines={profile.outgoingTotals.deduped_lines}
+      />
       <SubawardList title="Awards where this name is the sub-awardee" rows={profile.incoming} />
       <section className="flex flex-col gap-3">
         <h2 className="font-heading text-2xl">Files that name this recipient</h2>
@@ -200,13 +209,48 @@ export function RecipientPage() {
   );
 }
 
-function SubawardList({ title, rows }: { title: string; rows: Record<string, unknown>[] }) {
+function dedupeLabel(status: unknown): string {
+  switch (status) {
+    case "counted":
+      return "Counted";
+    case "older_revision":
+      return "Older report";
+    case "exact_duplicate":
+      return "Exact duplicate";
+    case "excluded":
+      return "Omitted";
+    default:
+      return "—";
+  }
+}
+
+function SubawardList({
+  title,
+  rows,
+  rawAmount,
+  dedupedAmount,
+  rawLines,
+  dedupedLines,
+}: {
+  title: string;
+  rows: Record<string, unknown>[];
+  rawAmount?: unknown;
+  dedupedAmount?: unknown;
+  rawLines?: unknown;
+  dedupedLines?: unknown;
+}) {
+  const showCompare = rawAmount !== undefined && dedupedAmount !== undefined;
   return (
     <section className="flex flex-col gap-3">
       <div className="flex items-end justify-between">
         <h2 className="font-heading text-2xl">{title}</h2>
         <CsvButton filename="subawards.csv" rows={rows} />
       </div>
+      {showCompare ? (
+        <p className="text-xs leading-5 text-muted-foreground">
+          Positive lines sum to {formatUsd(rawAmount)} as filed ({formatNumber(rawLines)} lines) and {formatUsd(dedupedAmount)} after keeping the latest report for each subaward number and subrecipient, then dropping an exact duplicate ({formatNumber(dedupedLines)} lines). The table lists the largest stored lines, including reports that are not counted.
+        </p>
+      ) : null}
       {!rows.length ? <p className="text-sm text-muted-foreground">No rows in this set.</p> : null}
       {rows.length ? (
         <Table>
@@ -216,6 +260,7 @@ function SubawardList({ title, rows }: { title: string; rows: Record<string, unk
               <Th>Amount</Th>
               <Th>Date</Th>
               <Th>ID</Th>
+              <Th>In the total</Th>
             </tr>
           </thead>
           <tbody>
@@ -225,6 +270,7 @@ function SubawardList({ title, rows }: { title: string; rows: Record<string, unk
                 <Td>{formatUsd(row.amount)}</Td>
                 <Td>{formatWhen(row.action_date)}</Td>
                 <Td>{String(row.subaward_id ?? "—")}</Td>
+                <Td>{dedupeLabel(row.dedupe_status)}</Td>
               </tr>
             ))}
           </tbody>

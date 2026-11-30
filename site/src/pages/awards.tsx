@@ -24,7 +24,7 @@ export function AwardsPage() {
         <div>
           <h1 className="font-heading text-3xl">Prime awards</h1>
           <p className="mt-1 max-w-3xl text-sm text-muted-foreground">
-            USAID is the awarding agency, the funding agency, or both. Award Amount and Total Outlays are the search-result fields. The year filter uses the fiscal year of Base Obligation Date.
+            USAID is the awarding agency, the funding agency, or both. Award Amount and Total Outlays are the search-result fields. Awarding office comes from the award detail record, because the search result leaves that field blank. The year filter uses the fiscal year of Base Obligation Date.
           </p>
         </div>
         <CsvButton filename="awards.csv" rows={rows} />
@@ -40,6 +40,7 @@ export function AwardsPage() {
             <Th>Award Amount</Th>
             <Th>Total Outlays</Th>
             <Th>Type</Th>
+            <Th>Awarding office</Th>
             <Th>FY</Th>
             <Th>Place</Th>
             <Th>Match</Th>
@@ -65,6 +66,7 @@ export function AwardsPage() {
                 {String(row.award_type ?? "")}
                 <span className="block text-xs text-muted-foreground">{String(row.usaid_role)} USAID</span>
               </Td>
+              <Td>{String(row.awarding_office ?? "—")}</Td>
               <Td>
                 {row.fiscal_year ? String(row.fiscal_year) : "—"}
                 <span className="block text-xs text-muted-foreground">{formatWhen(row.base_obligation_date)}</span>

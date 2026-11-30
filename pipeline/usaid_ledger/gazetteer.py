@@ -83,8 +83,11 @@ ORGANIZATIONS: list[dict] = [
         "name": "IREX",
         "kind": "organization",
         "resolve": True,
-        "search": ["IREX"],
-        "recipient_patterns": [r"^IREX$"],
+        "search": ["International Research and Exchanges Board", "IREX"],
+        "recipient_patterns": [
+            r"^IREX$",
+            r"^INTERNATIONAL RESEARCH AND EXCHANGES BOARD(?:\s+\(IREX\))?(?:,?\s+(?:INC\.?|INCORPORATED))?$",
+        ],
         "aliases": [("IREX", "upper")],
     },
     {

@@ -6,6 +6,7 @@ export type Filters = {
   program: string;
   awardType: string;
   document: string;
+  office: string;
   q: string;
 };
 
@@ -26,6 +27,7 @@ export function readFilters(params: SearchParams): Filters {
     program: one(params, "program").slice(0, 160),
     awardType: one(params, "awardType").slice(0, 80),
     document: one(params, "document").slice(0, 80),
+    office: one(params, "office").slice(0, 180),
     q: one(params, "q").slice(0, 200),
   };
 }

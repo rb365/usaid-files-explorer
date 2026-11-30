@@ -165,7 +165,9 @@ CREATE TABLE IF NOT EXISTS subawards (
     description VARCHAR,
     source VARCHAR,
     source_url VARCHAR,
-    query_id VARCHAR
+    query_id VARCHAR,
+    counts_in_total BOOLEAN,
+    dedupe_status VARCHAR
 );
 
 CREATE TABLE IF NOT EXISTS obligations_by_year (

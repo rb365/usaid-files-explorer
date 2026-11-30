@@ -30,9 +30,9 @@ Different UEIs are not merged. Google’s pattern does not include Google Irelan
 ### Limitations
 
 - Many files contain no dollar amount. Correspondence does not become an obligation.
-- Global Disinformation Index, YouTube, IREX, and Alphabet had no USAspending recipient under these name rules, so they are not in the money totals.
-- Awarding Office is empty on the awards in this pull, so the flow diagram has no bureau. It does not invent one.
-- Subaward lines were requested for 608 of 2,085 prime awards, and those requests finished. Recipients with more than 120 awards were limited to the 40 largest plus any award id printed in a file. The diagram does not draw a remainder for those recipients.
+- Global Disinformation Index, YouTube, and Alphabet had no USAspending recipient under these name rules, so they are not in the money totals. IREX is included under the legal name International Research and Exchanges Board Inc. The acronym search `IREX` still does not match that name by itself.
+- Awarding Office is blank in the USAspending search result. The value stored here is `office_agency_name` from the award detail record, and the site can filter on it.
+- Subaward lines are requested for every loaded prime award. A total counts the latest report for each subaward number and subrecipient, then drops an exact duplicate. The filed sum and the counted sum are both shown. VOID ids and amounts of zero stay in the table and are left out of the counted sum.
 - The three videos are catalogued and not transcribed. The text layer of this release contained no literal redaction marker. Black boxes were not reconstructed, including by OCR.
 - On the eight largest awards, Award Amount matched award-detail `total_obligation` eight times. Total Outlays matched `total_outlay` seven times. One contract has Total Outlays `0` in the search result and no `total_outlay` on the detail record.
 - The published Parquet is one ZSTD file per table, about 3.5 MB in total. Each file is far under the 100 MB Pages limit. The built site is about 80 MB because it includes the DuckDB-WASM binaries.
@@ -108,8 +108,8 @@ Parquet files are written beside the database. The app reads the DuckDB file.
 | Award Amount | USAspending `spending_by_award` field `Award Amount`. On the awards checked during ingest, this is compared with award-detail `total_obligation`. |
 | Total Outlays | USAspending field `Total Outlays`, compared with award-detail `total_outlay` on the same check. |
 | Bars by fiscal year | USAspending `spending_over_time`, field `aggregated_amount`, for USAID as the awarding agency. The fiscal year is the API’s, not the fiscal year of Base Obligation Date. |
-| Flow diagram, left side | Sum of Award Amount. An office appears only when Awarding Office is populated. |
-| Flow diagram, right side | Sum of subaward `amount`, excluding VOID ids and amounts of zero. A remainder is Award Amount minus that sum, and only when every subaward page for that recipient finished and no VOID line had a positive amount. |
+| Flow diagram, left side | Sum of Award Amount. The diagram draws the 12 largest awarding offices among the largest recipients. The home page table and the award filter list every office. |
+| Flow diagram, right side | Counted subaward `amount`: the latest report for each subaward number and subrecipient, excluding VOID ids, amounts of zero, older reports, and exact duplicates. A remainder is Award Amount minus that sum, and only when every subaward page for that recipient finished and no VOID line had a positive amount. |
 | Dollar amount in a document | The characters on that page. Approximate wording (“about”, “roughly”, and similar) is not given a number. |
 
 A program filter keeps awards to recipients that are named in a file which also names that program. It is a co-mention, not a CFDA code. CFDA 98.001 on a USAID award is the generic foreign-assistance code.
@@ -118,9 +118,9 @@ A program filter keeps awards to recipients that are named in a file which also 
 
 - Many files contain no dollar amount. Correspondence does not become an obligation.
 - The search window starts at 2007-10-01 because that is what the USAspending award search covers. Older assistance is outside this database.
-- Awarding Sub Agency is usually the same as the agency, and Awarding Office is usually empty. The diagram does not invent a bureau.
-- Subaward lines are requested for every prime award when a recipient has 120 or fewer USAID awards in this pull, otherwise for the 40 largest awards by Award Amount and any award whose id appears in a file. The diagram says when a remainder was withheld because of that.
-- VOID subaward ids and zero amounts are stored in the table and omitted from the diagram.
+- Awarding Sub Agency is usually the same as the agency. Awarding Office comes from the award detail, not from the blank search field.
+- Subaward lines are requested for every loaded prime award. The diagram says when a remainder was withheld because a pull did not finish or a VOID line had a positive amount.
+- VOID subaward ids and zero amounts are stored in the table and omitted from the diagram. Older FFATA reports and exact duplicate rows are stored too, and they are marked so a total can show the filed sum and the counted sum.
 - Videos are not transcribed.
 - ForeignAssistance.gov did not return a recipient-level extract when this pipeline was written. The probe result is stored in `source_notes`. Recipient totals are not taken from that site.
 - A file that mentions a recipient is not evidence that an award funded the activity described in the file.
@@ -141,15 +141,15 @@ Figures below are from the database built for the index fetched from https://www
 | Pages read by OCR | 496 |
 | Entities / mentions | 503 / 16,673 |
 | Document dollar strings / with a parsed number | 223 / 204 |
-| Entity matches / included in money totals | 101 / 61 |
-| Prime awards / subaward lines | 2,085 / 11,152 |
-| Award ids or UEIs found on a page | 154 |
+| Entity matches / included in money totals | 101 / 62 |
+| Prime awards / subaward lines | 2,145 / 16,580 |
+| Award ids or UEIs found on a page | 155 |
 
-The money totals on the overview are the 2,081 prime awards whose recipient match has confidence of at least 0.85. That is a name match to a file, not a finding that the award funded the activity in the file. Global Disinformation Index, YouTube, IREX, and Alphabet had no USAspending recipient under the name rules used here, so they are not in those totals.
+The money totals on the overview are the 2,141 prime awards whose recipient match has confidence of at least 0.85. That is a name match to a file, not a finding that the award funded the activity in the file. IREX is included as International Research and Exchanges Board Inc. Global Disinformation Index, YouTube, and Alphabet had no USAspending recipient under the name rules used here, so they are not in those totals. Department of State awards to IREX are outside the USAID agency filter and are not in the total.
 
 On the eight largest awards, Award Amount matched award-detail `total_obligation` eight times. Total Outlays matched `total_outlay` seven times. One contract, `CONT_AWD_AID623C000900014_7200_-NONE-_-NONE-`, has Total Outlays `0` in the search result and no `total_outlay` on the detail record.
 
-Subaward lines were requested for 608 of the 2,085 prime awards, and those 608 requests finished. A recipient with 120 or fewer awards in this pull had every prime expanded. A larger recipient was limited to the 40 largest awards plus any award id printed in a file. The diagram does not draw a remainder for a recipient when some of that recipient’s awards were not expanded. In this database that applies to 4 recipients.
+Subaward lines were requested for all 2,145 prime awards, and those requests finished. Awarding Office is populated from the award detail on 1,678 of them. The other 467 detail records have no `office_agency_name`. Positive prime-subaward lines sum to $13,575,977,195.44 as filed and $11,423,207,866.30 after the latest-report and exact-duplicate rule.
 
 ## Pages
 

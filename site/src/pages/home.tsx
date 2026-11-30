@@ -3,17 +3,17 @@ import { SankeyChart, TimeChart } from "../components/charts";
 import { Failure, Loading } from "../components/shell";
 import { CsvButton, MatchBadge, Table, Td, Th } from "../components/ui";
 import { asNumber, formatNumber, formatUsd, usaspendingRecipient } from "../lib/format";
-import { overview, sankeyGraph, spendingByYear } from "../lib/queries";
+import { awardingOffices, overview, sankeyGraph, spendingByYear } from "../lib/queries";
 import { useAsync } from "../lib/use-async";
 
 export function HomePage() {
   const state = useAsync(async () => {
-    const [data, series, flow] = await Promise.all([overview(), spendingByYear(), sankeyGraph()]);
-    return { data, series, flow };
+    const [data, series, flow, offices] = await Promise.all([overview(), spendingByYear(), sankeyGraph(), awardingOffices()]);
+    return { data, series, flow, offices };
   }, []);
   if (state.loading) return <Loading />;
   if (state.error || !state.data) return <Failure message={state.error ?? "The overview could not be loaded."} />;
-  const { data, series, flow } = state.data;
+  const { data, series, flow, offices } = state.data;
   const obligations = asNumber(data.totals.obligations);
   const overTime = asNumber(data.timeTotals.spending_over_time);
   const differ = obligations !== null && overTime !== null && Math.abs(obligations - overTime) > 0.5;
@@ -53,6 +53,45 @@ export function HomePage() {
             {differ ? " This total differs from the Award Amount sum. Both figures are shown as returned." : ""}
           </p>
         </article>
+      </section>
+      <section className="rounded-xl bg-card p-4 ring-1 ring-foreground/10">
+        <h2 className="text-sm font-medium">Subawards, as filed and counted once</h2>
+        <p className="mt-2 text-sm leading-6">
+          Positive prime-subaward lines sum to {formatUsd(data.subawardTotals.raw_amount)} as filed ({formatNumber(data.subawardTotals.raw_lines)} lines). Counting each subaward once — the latest report for a subaward number and subrecipient, then an exact duplicate removed — the total is {formatUsd(data.subawardTotals.deduped_amount)} ({formatNumber(data.subawardTotals.deduped_lines)} lines). The flow diagram uses the counted total.
+        </p>
+      </section>
+      <section className="flex flex-col gap-3">
+        <div className="flex flex-wrap items-end justify-between gap-2">
+          <h2 className="font-heading text-2xl">Awarding office</h2>
+        </div>
+        <p className="text-xs leading-5 text-muted-foreground">
+          {formatNumber(offices.coverage.with_office)} of {formatNumber(offices.coverage.awards)} matched awards have an awarding office from the USAspending award detail. The search result for that field is blank. Filter by office on the awards and recipients pages.
+          {offices.rows.length > 15 ? ` The table shows the 15 largest of ${formatNumber(offices.rows.length)} offices.` : ""}
+        </p>
+        <Table>
+          <thead>
+            <tr>
+              <Th>Office</Th>
+              <Th>Award Amount</Th>
+              <Th>Awards</Th>
+              <Th>Recipients</Th>
+            </tr>
+          </thead>
+          <tbody>
+            {offices.rows.slice(0, 15).map((row) => (
+              <tr key={row.office}>
+                <Td>
+                  <Link to={`/awards?office=${encodeURIComponent(row.office)}`} className="underline-offset-4 hover:underline">
+                    {row.office}
+                  </Link>
+                </Td>
+                <Td>{formatUsd(row.amount)}</Td>
+                <Td>{formatNumber(row.awards)}</Td>
+                <Td>{formatNumber(row.recipients)}</Td>
+              </tr>
+            ))}
+          </tbody>
+        </Table>
       </section>
       <section className="flex flex-col gap-3">
         <div className="flex flex-wrap items-end justify-between gap-2">
@@ -125,7 +164,7 @@ export function HomePage() {
       <section className="flex flex-col gap-3">
         <h2 className="font-heading text-2xl">Agency, recipient, subrecipient</h2>
         <p className="text-xs leading-5 text-muted-foreground">
-          Links into a recipient are that recipient&apos;s Award Amount. An awarding office is drawn only when USAspending populated Awarding Office. Links out to a subrecipient are summed subaward amounts, excluding VOID ids and amounts of zero ({formatNumber(flow.omittedLines)} omitted lines, {formatUsd(flow.omittedAmount)}). The other-recipients node is the exact sum of Award Amount outside the {formatNumber(flow.topCount)} largest recipients ({formatNumber(flow.otherPrimeCount)} recipients). A remainder is Award Amount minus summed positive subaward lines, and only when every subaward page for that recipient finished and no VOID line had a positive amount.
+          Links into a recipient are that recipient&apos;s Award Amount. The diagram draws the 12 largest awarding offices among those recipients and groups the rest as Other awarding offices. The table above lists offices for every matched award. Links out to a subrecipient are counted subaward amounts: the latest report for each subaward number and subrecipient, excluding VOID ids, amounts of zero, older reports, and exact duplicates ({formatNumber(flow.omittedLines)} zero or VOID lines, {formatUsd(flow.omittedAmount)}). The other-recipients node is the exact sum of Award Amount outside the {formatNumber(flow.topCount)} largest recipients ({formatNumber(flow.otherPrimeCount)} recipients). A remainder is Award Amount minus the counted subaward lines, and only when every subaward page for that recipient finished and no VOID line had a positive amount.
           {flow.incomplete ? ` ${formatNumber(flow.incomplete)} large recipients were not given a remainder because their subaward pull was incomplete.` : ""}
           {flow.unbalanced ? ` ${formatNumber(flow.unbalanced)} recipients had subaward lines totaling more than Award Amount, so no remainder was drawn.` : ""}
         </p>
