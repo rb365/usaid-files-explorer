@@ -158,7 +158,11 @@ def _base_filters(recipient_name: str, agency_role: str) -> dict:
 def _accepted_names(org: dict, refresh: bool) -> list[str]:
     found = []
     patterns = [re.compile(pattern) for pattern in org.get("recipient_patterns") or []]
-    searches = org.get("search") or [org["name"]]
+    searches = []
+    for text in org.get("search") or [org["name"]]:
+        for variant in _search_variants(text):
+            if variant not in searches:
+                searches.append(variant)
     for text in searches:
         status, body, _ = _post(
             "/api/v2/autocomplete/recipient/",
@@ -169,18 +173,11 @@ def _accepted_names(org: dict, refresh: bool) -> list[str]:
             continue
         for row in body.get("results") or []:
             name = (row.get("recipient_name") or "").strip()
-            if not name:
-                continue
-            upper = name.upper()
-            if patterns and not any(_pattern_accepts(pattern, upper) for pattern in patterns):
-                continue
-            if not patterns and _norm(name) != _norm(text):
-                continue
-            if name not in found:
+            if name and _name_accepted(org, patterns, name) and name not in found:
                 found.append(name)
-    if not found and patterns:
+    if not found:
         # Autocomplete sometimes misses a legal name that the award index still has.
-        # Read recipient names off the first award page and keep only pattern matches.
+        # Read recipient names off the first award page and keep only accepted matches.
         for text in searches:
             if len(text) < 6:
                 continue
@@ -199,7 +196,7 @@ def _accepted_names(org: dict, refresh: bool) -> list[str]:
                     continue
                 for item in body.get("results") or []:
                     name = (item.get("Recipient Name") or "").strip()
-                    if name and any(_pattern_accepts(pattern, name.upper()) for pattern in patterns) and name not in found:
+                    if name and _name_accepted(org, patterns, name) and name not in found:
                         found.append(name)
                 if found:
                     break
@@ -215,6 +212,63 @@ def _norm(value: str) -> str:
 _LEGAL_REST = re.compile(
     r"^(?:,?\s+(?:INC\.?|INCORPORATED|L\.L\.C\.|LLC|LTD\.?|LIMITED|CORP\.?|CORPORATION|LP|LLP))*$"
 )
+_PARENTHETICAL = re.compile(r"\([^)]*\)")
+_LEGAL_TAIL = re.compile(
+    r"(?:\s+(?:INC|INCORPORATED|LLC|LTD|LIMITED|CORP|CORPORATION|LP|LLP|L L C))+$"
+)
+
+
+def fold_org_name(value: str) -> str:
+    """Compare organization names after '&' / 'and', punctuation, and a leading 'The'.
+
+    Parenthetical acronyms and legal suffixes are removed so 'Inc.' and '(FHI)' do
+    not make a second organization. The remaining words still have to match.
+    """
+    text = (value or "").upper().replace("&", " AND ")
+    text = text.replace("'", "").replace("’", "").replace("`", "")
+    text = _PARENTHETICAL.sub(" ", text)
+    text = re.sub(r"[^A-Z0-9]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"^THE\s+", "", text)
+    previous = None
+    while text and previous != text:
+        previous = text
+        text = _LEGAL_TAIL.sub("", text).strip()
+    return text
+
+
+def _search_variants(text: str) -> list[str]:
+    found: list[str] = []
+
+    def add(value: str) -> None:
+        value = " ".join((value or "").split())
+        if value and value not in found:
+            found.append(value)
+
+    add(text)
+    add(text.replace("&", " and "))
+    add(re.sub(r"\band\b", "&", text, flags=re.IGNORECASE))
+    folded = fold_org_name(text)
+    if folded:
+        add(folded)
+        if not folded.startswith("THE "):
+            add(f"THE {folded}")
+    return found
+
+
+def _folded_pattern(pattern: re.Pattern[str]) -> re.Pattern[str] | None:
+    source = pattern.pattern
+    source = source.replace(r"\.", "")
+    source = source.replace(r"\,", " ")
+    source = source.replace("&", " AND ")
+    source = source.replace("-", " ")
+    source = source.replace("(?:", "(")
+    source = source.replace(",", " ")
+    source = re.sub(r"[ ]{2,}", " ", source)
+    try:
+        return re.compile(source)
+    except re.error:
+        return None
 # An exact ($) rule written for the bare name also accepts that name plus a
 # short parenthetical acronym and/or a legal suffix. It does not accept a
 # longer different name that merely shares a prefix.
@@ -238,14 +292,80 @@ def _pattern_accepts_one(pattern: re.Pattern[str], upper_name: str) -> bool:
 
 
 def _pattern_accepts(pattern: re.Pattern[str], upper_name: str) -> bool:
-    if _pattern_accepts_one(pattern, upper_name):
+    candidates = [upper_name]
+    ampersand = re.sub(r"\s+", " ", upper_name.replace("&", " AND ")).strip()
+    if ampersand not in candidates:
+        candidates.append(ampersand)
+    light = ampersand.replace(".", "").replace(",", " ").replace("'", "").replace("’", "")
+    light = re.sub(r"\s+", " ", light).strip()
+    if light not in candidates:
+        candidates.append(light)
+    folded = fold_org_name(upper_name)
+    if folded and folded not in candidates:
+        candidates.append(folded)
+    compiled = [pattern]
+    folded_pattern = _folded_pattern(pattern)
+    if folded_pattern is not None and folded_pattern.pattern != pattern.pattern:
+        compiled.append(folded_pattern)
+    for candidate in candidates:
+        for compiled_pattern in compiled:
+            if _pattern_accepts_one(compiled_pattern, candidate):
+                return True
+    if pattern.pattern.endswith("$"):
+        stripped = _TRAILING_QUALIFIER.sub("", upper_name).strip()
+        if stripped and stripped != upper_name and _pattern_accepts_one(pattern, stripped):
+            return True
+    return False
+
+
+_SUFFIX_CLASS = {
+    "INC": "inc",
+    "INCORPORATED": "inc",
+    "LLC": "llc",
+    "L L C": "llc",
+    "LTD": "ltd",
+    "LIMITED": "ltd",
+    "CORP": "corp",
+    "CORPORATION": "corp",
+    "LP": "lp",
+    "LLP": "llp",
+}
+
+
+def _stem_and_suffix(value: str) -> tuple[str, str | None]:
+    """Fold punctuation and a leading 'The' without dropping a legal suffix.
+
+    Two different suffixes (LLC and Corporation) are different legal persons.
+    A missing suffix still matches the same words plus one suffix, which is how
+    a file name omits 'Inc.'
+    """
+    text = (value or "").upper().replace("&", " AND ")
+    text = text.replace("'", "").replace("’", "").replace("`", "")
+    text = _PARENTHETICAL.sub(" ", text)
+    text = re.sub(r"[^A-Z0-9]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"^THE\s+", "", text)
+    for suffix in sorted(_SUFFIX_CLASS, key=len, reverse=True):
+        if text.endswith(f" {suffix}"):
+            return text[: -(len(suffix) + 1)].strip(), _SUFFIX_CLASS[suffix]
+    return text, None
+
+
+def _same_folded_organization(left: str, right: str) -> bool:
+    stem_left, suffix_left = _stem_and_suffix(left)
+    stem_right, suffix_right = _stem_and_suffix(right)
+    if not stem_left or stem_left != stem_right:
+        return False
+    if suffix_left is None or suffix_right is None:
         return True
-    if not pattern.pattern.endswith("$"):
-        return False
-    stripped = _TRAILING_QUALIFIER.sub("", upper_name).strip()
-    if not stripped or stripped == upper_name:
-        return False
-    return _pattern_accepts_one(pattern, stripped)
+    return suffix_left == suffix_right
+
+
+def _name_accepted(org: dict, patterns: list[re.Pattern[str]], recipient_name: str) -> bool:
+    upper = recipient_name.upper()
+    if patterns:
+        return any(_pattern_accepts(pattern, upper) for pattern in patterns)
+    return _same_folded_organization(recipient_name, org.get("name") or "")
 
 
 def _page_awards(con, recipient_name: str, agency_role: str, refresh: bool) -> list[dict]:
@@ -303,8 +423,10 @@ def _page_awards(con, recipient_name: str, agency_role: str, refresh: bool) -> l
     return rows
 
 
-def _spending_over_time(con, recipient_name: str, recipient_key: str, refresh: bool) -> None:
-    payload = {"group": "fiscal_year", "filters": _base_filters(recipient_name, "awarding")}
+def _spending_over_time(con, recipient_name: str, recipient_key: str, refresh: bool, uei: str | None = None) -> None:
+    # A legal-name search also matches other organizations that share those words.
+    # The UEI is the recipient the award rows use.
+    payload = {"group": "fiscal_year", "filters": _base_filters(uei or recipient_name, "awarding")}
     status, body, query_id = _post("/api/v2/search/spending_over_time/", payload, refresh)
     _record_query(con, query_id, "/api/v2/search/spending_over_time/", payload, status, recipient_name)
     if status != 200 or not isinstance(body, dict):
@@ -354,7 +476,14 @@ def _insert_award(con, item: dict) -> None:
     code = item.get("Place of Performance Country Code")
     con.execute(
         """
-        INSERT INTO awards VALUES (
+        INSERT INTO awards (
+            generated_internal_id, award_id, recipient_name, recipient_uei, recipient_key,
+            award_amount, total_outlays, award_amount_field, description, award_type,
+            award_type_group, awarding_agency, awarding_sub_agency, awarding_office,
+            funding_agency, funding_sub_agency, funding_office, start_date, end_date,
+            base_obligation_date, fiscal_year, place_country_code, place_country_name,
+            cfda_number, usaid_role, query_id, source_url
+        ) VALUES (
             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         )
         """,
@@ -784,7 +913,7 @@ def load_award_data(con, refresh: bool = False) -> None:
             if recipient_name not in loaded_recipients:
                 loaded_recipients.add(recipient_name)
                 con.execute("DELETE FROM obligations_by_year WHERE recipient_key = ?", [key])
-                _spending_over_time(con, recipient_name, key, refresh)
+                _spending_over_time(con, recipient_name, key, refresh, uei)
                 _subawards_as_subrecipient(con, recipient_name, refresh)
     _spot_check(con)
     _link_identifiers(con)
@@ -888,9 +1017,222 @@ def resolve_recipient(con, entity_id: str, refresh: bool = False) -> list[str]:
         if recipient_name not in loaded:
             loaded.add(recipient_name)
             con.execute("DELETE FROM obligations_by_year WHERE recipient_key = ?", [key])
-            _spending_over_time(con, recipient_name, key, refresh)
+            _spending_over_time(con, recipient_name, key, refresh, uei)
             _subawards_as_subrecipient(con, recipient_name, refresh)
     return names
+
+
+def resolve_pattern_entities(con, refresh: bool = False) -> None:
+    """Re-check file-extracted organization names with the folded name rule.
+
+    These entities have no gazetteer regex. A name is accepted only when the
+    folded words are the same, so a leading 'The' matches and a longer different
+    name does not.
+    """
+    rows = con.execute(
+        """
+        SELECT entity_id, name FROM entities
+        WHERE kind = 'organization_pattern'
+        ORDER BY name
+        """
+    ).fetchall()
+    for entity_id, name in rows:
+        org = {"name": name, "search": [name], "recipient_patterns": []}
+        names = _accepted_names(org, refresh)
+        print(f"[awards] pattern {name} recipients={names}", flush=True)
+        if not names:
+            continue
+        for recipient_name in names:
+            sample_uei = None
+            for role in ("awarding", "funding"):
+                for item in _page_awards(con, recipient_name, role, refresh):
+                    _insert_award(con, item)
+                    sample_uei = sample_uei or item.get("Recipient UEI")
+            stored = con.execute(
+                """
+                SELECT recipient_uei FROM awards
+                WHERE upper(recipient_name) = upper(?) AND recipient_uei IS NOT NULL
+                LIMIT 1
+                """,
+                [recipient_name],
+            ).fetchone()
+            uei = stored[0] if stored else sample_uei
+            key = _recipient_key(recipient_name, uei)
+            match_id = hashlib.sha1(f"{entity_id}|{key}".encode()).hexdigest()[:20]
+            if con.execute("SELECT 1 FROM entity_matches WHERE match_id = ?", [match_id]).fetchone():
+                continue
+            con.execute(
+                "INSERT INTO entity_matches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    match_id,
+                    entity_id,
+                    recipient_name,
+                    uei,
+                    key,
+                    "pattern_exact_name",
+                    0.90,
+                    True,
+                    (
+                        f"Folded legal name matched '{name}'. '&', 'and', punctuation, a leading 'The', "
+                        f"and a parenthetical acronym are treated as the same name. "
+                        f"Search window {AWARD_WINDOW_START} to {AWARD_WINDOW_END}."
+                    ),
+                ],
+            )
+
+
+def coalesce_blank_ueis(con) -> int:
+    """Give a blank-UEI award the UEI already stored on the same recipient name.
+
+    Only an exact name with exactly one known UEI is filled. Two UEIs that fold
+    to the same words stay separate.
+    """
+    rows = con.execute(
+        """
+        WITH named AS (
+            SELECT upper(trim(regexp_replace(recipient_name, '\\s+', ' ', 'g'))) AS name_key,
+                   recipient_uei
+            FROM awards
+            WHERE recipient_uei IS NOT NULL AND trim(recipient_uei) <> ''
+        ),
+        single AS (
+            SELECT name_key, any_value(recipient_uei) AS uei
+            FROM named
+            GROUP BY name_key
+            HAVING count(DISTINCT recipient_uei) = 1
+        )
+        SELECT a.generated_internal_id, s.uei, a.recipient_name
+        FROM awards a
+        JOIN single s
+          ON s.name_key = upper(trim(regexp_replace(a.recipient_name, '\\s+', ' ', 'g')))
+        WHERE a.recipient_uei IS NULL OR trim(a.recipient_uei) = ''
+        """
+    ).fetchall()
+    for generated_id, uei, name in rows:
+        con.execute(
+            """
+            UPDATE awards
+            SET recipient_uei = ?, recipient_key = ?
+            WHERE generated_internal_id = ?
+            """,
+            [uei, _recipient_key(name, uei), generated_id],
+        )
+    if rows:
+        print(f"[awards] filled {len(rows)} blank UEIs from the same legal name", flush=True)
+    return len(rows)
+
+
+def link_same_name_keys(con) -> int:
+    """Give every UEI on an already accepted legal name its own match.
+
+    Award paging stores each UEI as its own recipient. The first match used to
+    keep only one of those keys, so a second registration was loaded and then
+    left out of the totals.
+    """
+    rows = con.execute(
+        """
+        SELECT em.entity_id, a.recipient_name, a.recipient_uei, a.recipient_key,
+               any_value(em.method), any_value(em.confidence)
+        FROM entity_matches em
+        JOIN awards a
+          ON upper(trim(regexp_replace(a.recipient_name, '\\s+', ' ', 'g')))
+           = upper(trim(regexp_replace(em.recipient_name, '\\s+', ' ', 'g')))
+        WHERE em.include_in_totals
+          AND a.recipient_key IS NOT NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM entity_matches existing
+              WHERE existing.entity_id = em.entity_id
+                AND existing.recipient_key = a.recipient_key
+          )
+        GROUP BY em.entity_id, a.recipient_name, a.recipient_uei, a.recipient_key
+        """
+    ).fetchall()
+    for entity_id, name, uei, key, method, confidence in rows:
+        match_id = hashlib.sha1(f"{entity_id}|{key}".encode()).hexdigest()[:20]
+        con.execute(
+            "INSERT INTO entity_matches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                match_id,
+                entity_id,
+                name,
+                uei,
+                key,
+                method,
+                confidence,
+                True,
+                f"Same legal name as an included recipient, separate UEI {uei or 'none'}.",
+            ],
+        )
+    if rows:
+        print(f"[awards] linked {len(rows)} additional UEIs on names already included", flush=True)
+    return len(rows)
+
+
+def drop_repeated_uei_spending(con) -> int:
+    """Drop a UEI spending series that repeats another UEI of the same legal name.
+
+    USAspending's recipient search on a second UEI can return the first registration's
+    transactions. Adding both series would count those transactions twice.
+    """
+    rows = con.execute(
+        """
+        SELECT recipient_key, recipient_name, fiscal_year, aggregated_amount
+        FROM obligations_by_year
+        """
+    ).fetchall()
+    by_key: dict[str, dict] = {}
+    names: dict[str, str] = {}
+    for key, name, year, amount in rows:
+        by_key.setdefault(key, {})[year] = float(amount or 0)
+        names[key] = name
+    grouped: dict[str, list[str]] = {}
+    for key, name in names.items():
+        grouped.setdefault(" ".join((name or "").upper().split()), []).append(key)
+    drop: list[str] = []
+    for keys in grouped.values():
+        if len(keys) < 2:
+            continue
+        ranked = sorted(keys, key=lambda key: sum(by_key[key].values()), reverse=True)
+        keeper = ranked[0]
+        keep_years = by_key[keeper]
+        for key in ranked[1:]:
+            years = set(keep_years) | set(by_key[key])
+            compared = [year for year in years if abs(keep_years.get(year, 0)) > 1 or abs(by_key[key].get(year, 0)) > 1]
+            if len(compared) < 5:
+                continue
+            equal = sum(1 for year in compared if abs(keep_years.get(year, 0) - by_key[key].get(year, 0)) <= 1)
+            if equal / len(compared) >= 0.8:
+                drop.append(key)
+    for key in drop:
+        con.execute("DELETE FROM obligations_by_year WHERE recipient_key = ?", [key])
+    if drop:
+        print(f"[spending] dropped {len(drop)} repeated UEI series: {', '.join(drop)}", flush=True)
+    return len(drop)
+
+
+def refresh_spending_over_time(con, refresh: bool = False) -> None:
+    """Replace fiscal-year aggregates with a UEI search when the recipient has one."""
+    recipients = con.execute(
+        """
+        SELECT recipient_key,
+               arg_max(recipient_name, award_amount) AS recipient_name,
+               arg_max(recipient_uei, award_amount) AS recipient_uei
+        FROM awards
+        WHERE recipient_key IN (
+            SELECT recipient_key FROM entity_matches WHERE include_in_totals AND recipient_key IS NOT NULL
+        )
+        GROUP BY recipient_key
+        """
+    ).fetchall()
+    print(f"[spending] refreshing fiscal-year totals for {len(recipients)} recipients", flush=True)
+    for key, name, uei in recipients:
+        con.execute("DELETE FROM obligations_by_year WHERE recipient_key = ?", [key])
+        # A name search is not limited to that exact string. Without a UEI the
+        # fiscal-year total would mix in a different legal entity.
+        if not uei:
+            continue
+        _spending_over_time(con, name, key, refresh, uei)
+    drop_repeated_uei_spending(con)
 
 
 def _pull_subaward_pages(generated_id: str, refresh: bool) -> dict:
@@ -1111,93 +1453,158 @@ def ensure_subaward_columns(con) -> None:
         con.execute("ALTER TABLE subawards ADD COLUMN dedupe_status VARCHAR")
 
 
-def apply_subaward_dedupe(con) -> None:
-    """Mark one counted row per subaward number and subrecipient, then drop exact duplicates.
+def _canon_subaward_id(subaward_id: str | None, subaward_key: str) -> str:
+    raw = "".join((subaward_id or "").upper().split())
+    if not raw:
+        return f"KEY:{subaward_key}"
+    stripped = raw.lstrip("0")
+    return stripped or raw
 
-    A later FFATA report on the same prime, subaward number, and subrecipient replaces
-    earlier amounts. Leading zeros in the subaward number are ignored, so 0640.0086 and
-    640.0086 are one number. Rows that still share a prime, subrecipient, amount, action
-    date, and description are one report stored twice.
+
+def _subaward_rows(con) -> list[dict]:
+    columns = [
+        "subaward_key",
+        "prime_generated_internal_id",
+        "subaward_id",
+        "subrecipient_name",
+        "amount",
+        "action_date",
+        "description",
+        "source",
+    ]
+    return [
+        dict(zip(columns, row))
+        for row in con.execute(
+            """
+            SELECT subaward_key, prime_generated_internal_id, subaward_id, subrecipient_name,
+                   amount, action_date, description, source
+            FROM subawards
+            """
+        ).fetchall()
+    ]
+
+
+def classify_subaward_rows(rows: list[dict], replace_ratio: float = 0.8) -> dict[str, tuple[bool, str]]:
+    """Decide which FFATA lines belong in a subaward total.
+
+    2 CFR 170 says a report states the total amount of the subaward. A later
+    positive amount at least `replace_ratio` of the running total replaces it.
+    A smaller positive amount is an incremental action and is added. A negative
+    amount is a deobligation and is added, so a trailing negative does not erase
+    the earlier total. A zero does not change the total. An exact repeat of the
+    same amount on the same day is one report. USAspending's total_subaward_amount
+    is the sum of every stored line; this classification matches that sum when the
+    lines are already one action each, and it does not add cumulative restatements.
+    """
+    status: dict[str, tuple[bool, str]] = {}
+    groups: dict[tuple, list[dict]] = {}
+    for row in rows:
+        raw_id = "".join((row.get("subaward_id") or "").upper().split())
+        if raw_id == "VOID":
+            status[row["subaward_key"]] = (False, "excluded")
+            continue
+        sub_name = " ".join((row.get("subrecipient_name") or "").upper().split())
+        key = (
+            row.get("prime_generated_internal_id"),
+            row.get("source"),
+            _canon_subaward_id(row.get("subaward_id"), row["subaward_key"]),
+            sub_name,
+        )
+        groups.setdefault(key, []).append(row)
+
+    counted_rows: list[dict] = []
+    for grouped in groups.values():
+        ordered = sorted(
+            grouped,
+            key=lambda item: (
+                item.get("action_date") is None,
+                str(item.get("action_date") or ""),
+                float(item.get("amount") or 0),
+                item["subaward_key"],
+            ),
+        )
+        unique: list[dict] = []
+        seen: set[tuple] = set()
+        for item in ordered:
+            signature = (round(float(item.get("amount") or 0), 2), str(item.get("action_date")))
+            if signature in seen:
+                status[item["subaward_key"]] = (False, "exact_duplicate")
+                continue
+            seen.add(signature)
+            unique.append(item)
+        counted: list[dict] = []
+        current = 0.0
+        started = False
+        for item in unique:
+            amount = float(item.get("amount") or 0)
+            if amount == 0:
+                status[item["subaward_key"]] = (False, "ignored_zero")
+                continue
+            if not started:
+                counted = [item]
+                current = amount
+                started = True
+                continue
+            if amount < 0 or current <= 0 or amount + 1e-6 < current * replace_ratio:
+                counted.append(item)
+                current += amount
+                continue
+            for previous in counted:
+                status[previous["subaward_key"]] = (False, "older_revision")
+            counted = [item]
+            current = amount
+        for item in counted:
+            status[item["subaward_key"]] = (True, "counted")
+            counted_rows.append(item)
+
+    # Same description, amount, day, and subrecipient under two subaward numbers is one report.
+    bundles: dict[tuple, list[dict]] = {}
+    for item in counted_rows:
+        description = " ".join((item.get("description") or "").upper().split())
+        if not description:
+            continue
+        bundle = (
+            item.get("prime_generated_internal_id"),
+            item.get("source"),
+            " ".join((item.get("subrecipient_name") or "").upper().split()),
+            round(float(item.get("amount") or 0), 2),
+            str(item.get("action_date")),
+            description,
+        )
+        bundles.setdefault(bundle, []).append(item)
+    for bundled in bundles.values():
+        if len(bundled) < 2:
+            continue
+        bundled.sort(key=lambda item: item["subaward_key"])
+        for item in bundled[1:]:
+            status[item["subaward_key"]] = (False, "exact_duplicate")
+    return status
+
+
+def apply_subaward_dedupe(con) -> None:
+    """Mark the lines that add up to one total per subaward number and subrecipient.
+
+    Only prime-award lines enter that total. The subrecipient search repeats some
+    of the same reports from the other side and is not added again.
     """
     ensure_subaward_columns(con)
-    con.execute(
-        r"""
-        UPDATE subawards
-        SET counts_in_total = flags.counts_in_total,
-            dedupe_status = flags.dedupe_status
-        FROM (
-            WITH normed AS (
-                SELECT
-                    subaward_key,
-                    prime_generated_internal_id,
-                    source,
-                    upper(trim(regexp_replace(coalesce(subaward_id, ''), '\s+', '', 'g'))) AS raw_id,
-                    upper(trim(regexp_replace(coalesce(subrecipient_name, ''), '\s+', ' ', 'g'))) AS sub_name,
-                    amount,
-                    action_date,
-                    upper(trim(regexp_replace(coalesce(description, ''), '\s+', ' ', 'g'))) AS description_norm,
-                    CASE
-                        WHEN upper(trim(regexp_replace(coalesce(subaward_id, ''), '\s+', '', 'g'))) = '' THEN ''
-                        WHEN ltrim(upper(trim(regexp_replace(coalesce(subaward_id, ''), '\s+', '', 'g'))), '0') = ''
-                            THEN upper(trim(regexp_replace(coalesce(subaward_id, ''), '\s+', '', 'g')))
-                        ELSE ltrim(upper(trim(regexp_replace(coalesce(subaward_id, ''), '\s+', '', 'g'))), '0')
-                    END AS canon_id
-                FROM subawards
-            ),
-            ranked AS (
-                SELECT *,
-                    row_number() OVER (
-                        PARTITION BY prime_generated_internal_id, source,
-                            CASE WHEN canon_id = '' THEN subaward_key ELSE canon_id END,
-                            sub_name
-                        ORDER BY action_date DESC NULLS LAST, amount DESC NULLS LAST, subaward_key
-                    ) AS revision_rank,
-                    first_value(amount) OVER (
-                        PARTITION BY prime_generated_internal_id, source,
-                            CASE WHEN canon_id = '' THEN subaward_key ELSE canon_id END,
-                            sub_name
-                        ORDER BY action_date DESC NULLS LAST, amount DESC NULLS LAST, subaward_key
-                    ) AS kept_amount,
-                    first_value(action_date) OVER (
-                        PARTITION BY prime_generated_internal_id, source,
-                            CASE WHEN canon_id = '' THEN subaward_key ELSE canon_id END,
-                            sub_name
-                        ORDER BY action_date DESC NULLS LAST, amount DESC NULLS LAST, subaward_key
-                    ) AS kept_date
-                FROM normed
-            ),
-            latest AS (
-                SELECT *,
-                    row_number() OVER (
-                        PARTITION BY prime_generated_internal_id, source, sub_name, amount, action_date,
-                            CASE WHEN description_norm = '' THEN canon_id ELSE description_norm END
-                        ORDER BY canon_id, subaward_key
-                    ) AS dup_rank
-                FROM ranked
-                WHERE revision_rank = 1
-            )
-            SELECT
-                ranked.subaward_key,
-                (
-                    ranked.revision_rank = 1
-                    AND coalesce(latest.dup_rank, 1) = 1
-                    AND coalesce(ranked.amount, 0) > 0
-                    AND ranked.raw_id <> 'VOID'
-                ) AS counts_in_total,
-                CASE
-                    WHEN NOT (coalesce(ranked.amount, 0) > 0 AND ranked.raw_id <> 'VOID') THEN 'excluded'
-                    WHEN ranked.revision_rank > 1
-                         AND ranked.amount IS NOT DISTINCT FROM ranked.kept_amount
-                         AND ranked.action_date IS NOT DISTINCT FROM ranked.kept_date THEN 'exact_duplicate'
-                    WHEN ranked.revision_rank > 1 THEN 'older_revision'
-                    WHEN coalesce(latest.dup_rank, 1) > 1 THEN 'exact_duplicate'
-                    ELSE 'counted'
-                END AS dedupe_status
-            FROM ranked
-            LEFT JOIN latest USING (subaward_key)
-        ) flags
-        WHERE subawards.subaward_key = flags.subaward_key
+    rows = _subaward_rows(con)
+    flags = classify_subaward_rows(rows)
+    source_by_key = {row["subaward_key"]: row.get("source") for row in rows}
+    updates = []
+    for key, (counts, label) in flags.items():
+        if source_by_key.get(key) != "prime_award_subawards":
+            counts = False
+            if label == "counted":
+                label = "subrecipient_search"
+        updates.append((counts, label, key))
+    con.executemany(
         """
+        UPDATE subawards
+        SET counts_in_total = ?, dedupe_status = ?
+        WHERE subaward_key = ?
+        """,
+        updates,
     )
     counted = con.execute("SELECT count(*) FROM subawards WHERE counts_in_total").fetchone()[0]
     print(f"[subawards] {counted} lines count toward totals", flush=True)
@@ -1259,12 +1666,15 @@ def write_public_notes(con) -> None:
             "subaward-dedupe",
             "subawards",
             (
-                "FFATA resubmissions are not added together. For each prime award, subaward number, and "
-                "subrecipient, the counted amount is the latest action date. A leading zero in the subaward "
-                "number does not make a second subaward. An exact duplicate is a second row with the same "
-                f"prime, subrecipient, amount, action date, and description. Positive prime-subaward lines sum "
-                f"to {raw_amount} as filed and {deduped_amount} after that rule ({counted} counted rows). "
-                "The flow diagram uses the counted amount. Both figures are shown."
+                "A FFATA report is supposed to state the total amount of that subaward. "
+                "For each prime, subaward number, and subrecipient, a later positive amount that is at least "
+                "80 percent of the running total replaces it. A smaller positive amount is added. A negative "
+                "amount is added as a deobligation, so a trailing negative or zero does not erase the subaward. "
+                "A leading zero in the subaward number does not make a second subaward. An exact duplicate is "
+                "another row with the same amount and action date. "
+                f"Positive prime-subaward lines sum to {raw_amount} as filed and {deduped_amount} after that rule "
+                f"({counted} counted rows). USAspending's total_subaward_amount adds every stored line, including "
+                "cumulative restatements. The flow diagram uses the counted amount. Both figures are shown."
             ),
         ],
     )

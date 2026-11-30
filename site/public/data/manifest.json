@@ -2,7 +2,7 @@
   "built_with_duckdb": "v2.0.1",
   "browser_engine": "DuckDB-WASM 1.33.1-dev57.0",
   "compression": "zstd",
-  "bytes": 3837251,
+  "bytes": 3951283,
   "files": [
     {
       "name": "documents",
@@ -55,26 +55,26 @@
     {
       "name": "entity_matches",
       "file": "entity_matches.parquet",
-      "rows": 101,
-      "bytes": 7322
+      "rows": 116,
+      "bytes": 8245
     },
     {
       "name": "awards",
       "file": "awards.parquet",
-      "rows": 2145,
-      "bytes": 180141
+      "rows": 2492,
+      "bytes": 246823
     },
     {
       "name": "subawards",
       "file": "subawards.parquet",
-      "rows": 16580,
-      "bytes": 936390
+      "rows": 17411,
+      "bytes": 972501
     },
     {
       "name": "obligations_by_year",
       "file": "obligations_by_year.parquet",
-      "rows": 1140,
-      "bytes": 10004
+      "rows": 589,
+      "bytes": 8652
     },
     {
       "name": "document_award_links",
@@ -86,19 +86,25 @@
       "name": "source_notes",
       "file": "source_notes.parquet",
       "rows": 6,
-      "bytes": 2931
+      "bytes": 3045
     },
     {
       "name": "subaward_fetches",
       "file": "subaward_fetches.parquet",
-      "rows": 2145,
-      "bytes": 15520
+      "rows": 2492,
+      "bytes": 17623
     },
     {
       "name": "obligation_checks",
       "file": "obligation_checks.parquet",
       "rows": 8,
       "bytes": 1633
+    },
+    {
+      "name": "reconciliation",
+      "file": "reconciliation.parquet",
+      "rows": 180,
+      "bytes": 9451
     },
     {
       "name": "ingest_runs",

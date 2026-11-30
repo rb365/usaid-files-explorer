@@ -9,6 +9,7 @@ const LINKS = [
   ["Documents", "/documents"],
   ["Network", "/network"],
   ["SQL", "/sql"],
+  ["Data notes", "/notes"],
   ["About", "/about"],
 ];
 

@@ -32,7 +32,7 @@ Different UEIs are not merged. Google’s pattern does not include Google Irelan
 - Many files contain no dollar amount. Correspondence does not become an obligation.
 - Global Disinformation Index, YouTube, and Alphabet had no USAspending recipient under these name rules, so they are not in the money totals. IREX is included under the legal name International Research and Exchanges Board Inc. The acronym search `IREX` still does not match that name by itself.
 - Awarding Office is blank in the USAspending search result. The value stored here is `office_agency_name` from the award detail record, and the site can filter on it.
-- Subaward lines are requested for every loaded prime award. A total counts the latest report for each subaward number and subrecipient, then drops an exact duplicate. The filed sum and the counted sum are both shown. VOID ids and amounts of zero stay in the table and are left out of the counted sum.
+- Subaward lines are requested for every loaded prime award. A counted total keeps one amount per subaward: a later positive report replaces the running total when it is at least 80 percent of it, a smaller positive amount is added, a negative amount is added, a zero does not erase the subaward, and an exact duplicate is kept once. The filed sum is the sum of every stored line and is the figure that matches USAspending `total_subaward_amount`. VOID ids stay in the table and are left out of the counted sum.
 - The three videos are catalogued and not transcribed. The text layer of this release contained no literal redaction marker. Black boxes were not reconstructed, including by OCR.
 - On the eight largest awards, Award Amount matched award-detail `total_obligation` eight times. Total Outlays matched `total_outlay` seven times. One contract has Total Outlays `0` in the search result and no `total_outlay` on the detail record.
 - The published Parquet is one ZSTD file per table, about 3.5 MB in total. Each file is far under the 100 MB Pages limit. The built site is about 80 MB because it includes the DuckDB-WASM binaries.
@@ -109,7 +109,7 @@ Parquet files are written beside the database. The app reads the DuckDB file.
 | Total Outlays | USAspending field `Total Outlays`, compared with award-detail `total_outlay` on the same check. |
 | Bars by fiscal year | USAspending `spending_over_time`, field `aggregated_amount`, for USAID as the awarding agency. The fiscal year is the API’s, not the fiscal year of Base Obligation Date. |
 | Flow diagram, left side | Sum of Award Amount. The diagram draws the 12 largest awarding offices among the largest recipients. The home page table and the award filter list every office. |
-| Flow diagram, right side | Counted subaward `amount`: the latest report for each subaward number and subrecipient, excluding VOID ids, amounts of zero, older reports, and exact duplicates. A remainder is Award Amount minus that sum, and only when every subaward page for that recipient finished and no VOID line had a positive amount. |
+| Flow diagram, right side | Counted subaward `amount` under the cumulative-or-incremental rule, excluding VOID ids, zeros, older restatements, and exact duplicates. Dollar labels are drawn on the larger links. A remainder is Award Amount minus that sum, and only when every subaward page for that recipient finished and no VOID line had a positive amount. |
 | Dollar amount in a document | The characters on that page. Approximate wording (“about”, “roughly”, and similar) is not given a number. |
 
 A program filter keeps awards to recipients that are named in a file which also names that program. It is a co-mention, not a CFDA code. CFDA 98.001 on a USAID award is the generic foreign-assistance code.
@@ -120,7 +120,7 @@ A program filter keeps awards to recipients that are named in a file which also 
 - The search window starts at 2007-10-01 because that is what the USAspending award search covers. Older assistance is outside this database.
 - Awarding Sub Agency is usually the same as the agency. Awarding Office comes from the award detail, not from the blank search field.
 - Subaward lines are requested for every loaded prime award. The diagram says when a remainder was withheld because a pull did not finish or a VOID line had a positive amount.
-- VOID subaward ids and zero amounts are stored in the table and omitted from the diagram. Older FFATA reports and exact duplicate rows are stored too, and they are marked so a total can show the filed sum and the counted sum.
+- VOID subaward ids and zero amounts are stored in the table and omitted from the diagram. Older restatements and exact duplicate rows are stored too, and they are marked so a total can show the filed sum and the counted sum. A zero report does not drop a subaward that has a positive report.
 - Videos are not transcribed.
 - ForeignAssistance.gov did not return a recipient-level extract when this pipeline was written. The probe result is stored in `source_notes`. Recipient totals are not taken from that site.
 - A file that mentions a recipient is not evidence that an award funded the activity described in the file.
@@ -141,15 +141,15 @@ Figures below are from the database built for the index fetched from https://www
 | Pages read by OCR | 496 |
 | Entities / mentions | 503 / 16,673 |
 | Document dollar strings / with a parsed number | 223 / 204 |
-| Entity matches / included in money totals | 101 / 62 |
-| Prime awards / subaward lines | 2,145 / 16,580 |
+| Entity matches / included in money totals | 116 / 78 |
+| Prime awards / subaward lines | 2,492 / 17,411 |
 | Award ids or UEIs found on a page | 155 |
 
-The money totals on the overview are the 2,141 prime awards whose recipient match has confidence of at least 0.85. That is a name match to a file, not a finding that the award funded the activity in the file. IREX is included as International Research and Exchanges Board Inc. Global Disinformation Index, YouTube, and Alphabet had no USAspending recipient under the name rules used here, so they are not in those totals. Department of State awards to IREX are outside the USAID agency filter and are not in the total.
+The money totals on the overview are the 2,492 prime awards whose recipient match has confidence of at least 0.85. That is a name match to a file, not a finding that the award funded the activity in the file. IREX is included as International Research and Exchanges Board Inc. Consortium for Elections & Political Process Strengthening is included under that legal name. Family Health International (FHI), UEI HHNXTKC5P8N9, is included beside Family Health International, UEI VRAASTY11EA3, and the two are also shown as one organization. Global Disinformation Index, YouTube, and Alphabet had no USAspending recipient under the name rules used here, so they are not in those totals. Department of State awards to IREX are outside the USAID agency filter and are not in the total.
 
-On the eight largest awards, Award Amount matched award-detail `total_obligation` eight times. Total Outlays matched `total_outlay` seven times. One contract, `CONT_AWD_AID623C000900014_7200_-NONE-_-NONE-`, has Total Outlays `0` in the search result and no `total_outlay` on the detail record.
+Award Amount matches award-detail `total_obligation` on all 2,492 awards. Total Outlays matches `total_outlay` on every award whose detail record has that field. The comparison is on the data notes page.
 
-Subaward lines were requested for all 2,145 prime awards, and those requests finished. Awarding Office is populated from the award detail on 1,678 of them. The other 467 detail records have no `office_agency_name`. Positive prime-subaward lines sum to $13,575,977,195.44 as filed and $11,423,207,866.30 after the latest-report and exact-duplicate rule.
+Subaward lines were requested for all 2,492 prime awards, and those requests finished. Awarding Office is populated from the award detail on 1,911 of them. The other 581 detail records have no `office_agency_name`. Positive prime-subaward lines sum to $15,804,810,541.99 as filed. The counted total, after the cumulative-or-incremental rule, is $14,158,097,224.11. The sum of every stored prime line, including negatives and zeros, is $15,597,773,425.59, which matches the sum of award-detail `total_subaward_amount`.
 
 ## Pages
 
@@ -159,6 +159,7 @@ Subaward lines were requested for all 2,145 prime awards, and those requests fin
 - `/documents` — full-text search and the extracted text
 - `/network` — organizations and people that occur in the same file
 - `/sql` — one read-only statement
+- `/notes` — Award Amount, outlays, and subawards, and the reconciliation
 - `/about` — the publisher’s notice, the spot check, and the ingest notes
 
 CSV for a filtered view is the `CSV` link on that view. SQL results have their own CSV button, capped at 500 rows.

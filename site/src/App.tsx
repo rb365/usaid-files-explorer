@@ -7,6 +7,7 @@ import { AwardsPage } from "./pages/awards";
 import { DocumentPage, DocumentsPage } from "./pages/documents";
 import { HomePage } from "./pages/home";
 import { NetworkPage } from "./pages/network";
+import { NotesPage } from "./pages/notes";
 import { RecipientPage, RecipientsPage } from "./pages/recipients";
 import { SqlPage } from "./pages/sql";
 
@@ -38,6 +39,7 @@ export default function App() {
             <Route path="/documents/:id" element={<DocumentPage />} />
             <Route path="/network" element={<NetworkPage />} />
             <Route path="/sql" element={<SqlPage />} />
+            <Route path="/notes" element={<NotesPage />} />
             <Route path="/about" element={<AboutPage />} />
             <Route path="*" element={<Failure message="That page is not part of this site." />} />
           </Routes>

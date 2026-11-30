@@ -16,11 +16,16 @@ from usaid_ledger.awards import (
     _link_identifiers,
     apply_subaward_dedupe,
     backfill_awarding_offices,
+    coalesce_blank_ueis,
+    link_same_name_keys,
     ensure_subaward_columns,
     fetch_unexpanded_subawards,
+    refresh_spending_over_time,
+    resolve_pattern_entities,
     resolve_recipient,
     write_public_notes,
 )
+from usaid_ledger.reconcile import apply_quality_flags, backfill_award_details, build_reconciliation
 from usaid_ledger.config import DB_PATH, ROOT
 from usaid_ledger.export_pages import main as export_pages
 from usaid_ledger.schema import SCHEMA
@@ -137,6 +142,18 @@ def main() -> None:
     con = open_database()
     print("[duckdb]", con.execute("SELECT version()").fetchone()[0], flush=True)
     before = {
+        "overview": con.execute(
+            """
+            WITH matched AS (
+                SELECT recipient_key FROM entity_matches
+                WHERE include_in_totals AND recipient_key IS NOT NULL
+                GROUP BY 1
+            )
+            SELECT count(*), count(DISTINCT a.recipient_key),
+                   round(sum(a.award_amount), 2), round(sum(a.total_outlays), 2)
+            FROM awards a JOIN matched USING (recipient_key)
+            """
+        ).fetchone(),
         "irex": recipient_total(con, "organization:irex"),
         "AID620A1100002": _award_subtotal(con, "AID620A1100002"),
         "AID278A001000407": _award_subtotal(con, "AID278A001000407"),
@@ -144,14 +161,37 @@ def main() -> None:
             "SELECT count(*), count(nullif(trim(awarding_office), '')) FROM awards"
         ).fetchone(),
     }
-    resolve_recipient(con, "organization:irex")
+    resolve_recipient(con, "organization:cepps")
+    resolve_recipient(con, "organization:fhi360")
+    resolve_pattern_entities(con)
+    coalesce_blank_ueis(con)
+    link_same_name_keys(con)
+    refresh_spending_over_time(con)
     _link_identifiers(con)
     fetch_unexpanded_subawards(con)
     backfill_awarding_offices(con)
+    backfill_award_details(con)
     apply_subaward_dedupe(con)
+    apply_quality_flags(con)
+    build_reconciliation(con)
     write_public_notes(con)
     after = {
+        "overview": con.execute(
+            """
+            WITH matched AS (
+                SELECT recipient_key FROM entity_matches
+                WHERE include_in_totals AND recipient_key IS NOT NULL
+                GROUP BY 1
+            )
+            SELECT count(*), count(DISTINCT a.recipient_key),
+                   round(sum(a.award_amount), 2), round(sum(a.total_outlays), 2),
+                   round(sum(a.subaward_counted), 2), round(sum(a.total_subaward_amount), 2)
+            FROM awards a JOIN matched USING (recipient_key)
+            """
+        ).fetchone(),
         "irex": recipient_total(con, "organization:irex"),
+        "cepps": recipient_total(con, "organization:cepps"),
+        "fhi": recipient_total(con, "organization:fhi360"),
         "AID620A1100002": _award_subtotal(con, "AID620A1100002"),
         "AID278A001000407": _award_subtotal(con, "AID278A001000407"),
         "AID615A1600011": _award_subtotal(con, "AID615A1600011"),
