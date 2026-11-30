@@ -9,6 +9,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timezone
 
 import pycountry
@@ -124,11 +126,13 @@ def _cache_put(key: str, payload: dict) -> None:
 def _post(endpoint: str, payload: dict, refresh: bool) -> tuple[int, dict | str, str]:
     query_id = _qid({"endpoint": endpoint, "payload": payload})
     if not refresh:
-        cached = _cache_get(query_id)
+        with _cache_lock:
+            cached = _cache_get(query_id)
         if cached is not None:
             return cached["status"], cached["body"], query_id
     status, body = api_post(API + endpoint, payload)
-    _cache_put(query_id, {"status": status, "body": body, "endpoint": endpoint, "payload": payload})
+    with _cache_lock:
+        _cache_put(query_id, {"status": status, "body": body, "endpoint": endpoint, "payload": payload})
     return status, body, query_id
 
 
@@ -211,9 +215,16 @@ def _norm(value: str) -> str:
 _LEGAL_REST = re.compile(
     r"^(?:,?\s+(?:INC\.?|INCORPORATED|L\.L\.C\.|LLC|LTD\.?|LIMITED|CORP\.?|CORPORATION|LP|LLP))*$"
 )
+# An exact ($) rule written for the bare name also accepts that name plus a
+# short parenthetical acronym and/or a legal suffix. It does not accept a
+# longer different name that merely shares a prefix.
+_TRAILING_QUALIFIER = re.compile(
+    r"(?:\s+\([A-Z0-9]{2,12}\))?(?:,?\s+(?:INC\.?|INCORPORATED|L\.L\.C\.|LLC|LTD\.?|LIMITED|CORP\.?|CORPORATION|LP|LLP))+$"
+)
+_cache_lock = threading.Lock()
 
 
-def _pattern_accepts(pattern: re.Pattern[str], upper_name: str) -> bool:
+def _pattern_accepts_one(pattern: re.Pattern[str], upper_name: str) -> bool:
     match = pattern.search(upper_name)
     if not match:
         return False
@@ -224,6 +235,17 @@ def _pattern_accepts(pattern: re.Pattern[str], upper_name: str) -> bool:
     if pattern.pattern.endswith(r"\b"):
         return _LEGAL_REST.fullmatch(upper_name[match.end() :]) is not None
     return True
+
+
+def _pattern_accepts(pattern: re.Pattern[str], upper_name: str) -> bool:
+    if _pattern_accepts_one(pattern, upper_name):
+        return True
+    if not pattern.pattern.endswith("$"):
+        return False
+    stripped = _TRAILING_QUALIFIER.sub("", upper_name).strip()
+    if not stripped or stripped == upper_name:
+        return False
+    return _pattern_accepts_one(pattern, stripped)
 
 
 def _page_awards(con, recipient_name: str, agency_role: str, refresh: bool) -> list[dict]:
@@ -394,12 +416,16 @@ def _subawards_for_prime(con, generated_id: str, prime_award_id: str, prime_name
             amount = row.get("amount")
             action = row.get("action_date")
             sub_name = row.get("recipient_name")
-            key = hashlib.sha1(
-                f"{generated_id}|{sub_id}|{sub_name}|{amount}|{action}".encode()
-            ).hexdigest()[:20]
+            report_id = row.get("id")
+            identity = report_id if report_id is not None else f"{sub_id}|{sub_name}|{amount}|{action}|{row.get('description')}"
+            key = hashlib.sha1(f"{generated_id}|{identity}".encode()).hexdigest()[:20]
             con.execute(
                 """
-                INSERT INTO subawards
+                INSERT INTO subawards (
+                    subaward_key, prime_generated_internal_id, prime_award_id, prime_recipient_name,
+                    subaward_id, subrecipient_name, amount, action_date, description,
+                    source, source_url, query_id
+                )
                 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 WHERE NOT EXISTS (SELECT 1 FROM subawards WHERE subaward_key = ?)
                 """,
@@ -476,7 +502,11 @@ def _subawards_as_subrecipient(con, recipient_name: str, refresh: bool) -> None:
                 ).hexdigest()[:20]
                 con.execute(
                     """
-                    INSERT INTO subawards
+                    INSERT INTO subawards (
+                        subaward_key, prime_generated_internal_id, prime_award_id, prime_recipient_name,
+                        subaward_id, subrecipient_name, amount, action_date, description,
+                        source, source_url, query_id
+                    )
                     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                     WHERE NOT EXISTS (SELECT 1 FROM subawards WHERE subaward_key = ?)
                     """,
@@ -758,48 +788,496 @@ def load_award_data(con, refresh: bool = False) -> None:
                 _subawards_as_subrecipient(con, recipient_name, refresh)
     _spot_check(con)
     _link_identifiers(con)
-    award_rows = con.execute(
+    fetch_unexpanded_subawards(con, refresh=refresh)
+    backfill_awarding_offices(con)
+    apply_subaward_dedupe(con)
+    write_public_notes(con)
+
+
+def resolve_recipient(con, entity_id: str, refresh: bool = False) -> list[str]:
+    """Resolve one gazetteer entity and store its USAID awards.
+
+    Used to add a recipient that the name rules previously missed without
+    re-downloading every other recipient.
+    """
+    org = GAZETTEER_BY_ID.get(entity_id)
+    if org is None:
+        raise KeyError(entity_id)
+    row = con.execute(
+        "SELECT name, kind FROM entities WHERE entity_id = ?",
+        [entity_id],
+    ).fetchone()
+    name = row[0] if row else org["name"]
+    kind = row[1] if row else "organization"
+    names = _accepted_names(org, refresh)
+    print(f"[awards] resolve {name} recipients={names}", flush=True)
+    con.execute(
         """
-        WITH counts AS (
-            SELECT recipient_key, count(*) AS n FROM awards GROUP BY 1
-        ),
-        ranked AS (
-            SELECT a.generated_internal_id, a.award_id, a.recipient_name,
-                   row_number() OVER (
-                       PARTITION BY a.recipient_key
-                       ORDER BY a.award_amount DESC NULLS LAST
-                   ) AS rk,
-                   c.n
-            FROM awards a
-            JOIN counts c USING (recipient_key)
+        DELETE FROM entity_matches
+        WHERE entity_id = ? AND method = 'no_usaspending_recipient'
+        """,
+        [entity_id],
+    )
+    if not names:
+        con.execute(
+            "INSERT INTO entity_matches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                f"none-{entity_id}",
+                entity_id,
+                None,
+                None,
+                None,
+                "no_usaspending_recipient",
+                0.0,
+                False,
+                "Autocomplete and the award-count endpoint returned no USAID recipient under the stated name rules.",
+            ],
         )
-        SELECT generated_internal_id, award_id, recipient_name
-        FROM ranked
-        WHERE n <= 120
-           OR rk <= 40
-           OR generated_internal_id IN (
-                SELECT generated_internal_id FROM document_award_links
-                WHERE generated_internal_id IS NOT NULL
-           )
+        return []
+    method = (
+        "exact_name"
+        if kind != "organization_pattern" and any(_norm(item) == _norm(name) for item in names)
+        else "alias"
+    )
+    if kind == "organization_pattern":
+        method = "pattern_exact_name"
+    confidence = 0.95 if method == "exact_name" else 0.85 if method == "alias" else 0.90
+    if len(names) > 1 and method == "alias":
+        confidence = 0.85
+    include = confidence >= TOTALS_CONFIDENCE
+    loaded: set[str] = set()
+    for recipient_name in names:
+        sample_uei = None
+        for role in ("awarding", "funding"):
+            for item in _page_awards(con, recipient_name, role, refresh):
+                _insert_award(con, item)
+                sample_uei = sample_uei or item.get("Recipient UEI")
+        stored = con.execute(
+            """
+            SELECT recipient_uei FROM awards
+            WHERE upper(recipient_name) = upper(?) AND recipient_uei IS NOT NULL
+            LIMIT 1
+            """,
+            [recipient_name],
+        ).fetchone()
+        uei = stored[0] if stored else sample_uei
+        key = _recipient_key(recipient_name, uei)
+        match_id = hashlib.sha1(f"{entity_id}|{key}".encode()).hexdigest()[:20]
+        already = con.execute(
+            "SELECT 1 FROM entity_matches WHERE match_id = ?",
+            [match_id],
+        ).fetchone()
+        if not already:
+            con.execute(
+                "INSERT INTO entity_matches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    match_id,
+                    entity_id,
+                    recipient_name,
+                    uei,
+                    key,
+                    method,
+                    confidence,
+                    include,
+                    (
+                        f"USAspending recipient name matched gazetteer rule for entity '{name}'. "
+                        f"Search window {AWARD_WINDOW_START} to {AWARD_WINDOW_END}. Agency filter {AWARDING_AGENCY}."
+                    ),
+                ],
+            )
+        if recipient_name not in loaded:
+            loaded.add(recipient_name)
+            con.execute("DELETE FROM obligations_by_year WHERE recipient_key = ?", [key])
+            _spending_over_time(con, recipient_name, key, refresh)
+            _subawards_as_subrecipient(con, recipient_name, refresh)
+    return names
+
+
+def _pull_subaward_pages(generated_id: str, refresh: bool) -> dict:
+    pages = []
+    page = 1
+    complete = False
+    note = "no subaward pages returned"
+    try:
+        while page <= 30:
+            payload = {
+                "order": "desc",
+                "limit": 100,
+                "page": page,
+                "sort": "amount",
+                "award_id": generated_id,
+            }
+            status, body, query_id = _post("/api/v2/subawards/", payload, refresh)
+            pages.append((query_id, status, body, payload))
+            if status != 200 or not isinstance(body, dict):
+                note = f"page {page} returned {status}"
+                complete = False
+                break
+            results = body.get("results") or []
+            meta = body.get("page_metadata") or {}
+            if not meta.get("hasNext") or not results:
+                complete = True
+                note = "pagination finished"
+                break
+            page += 1
+        else:
+            complete = False
+            note = "stopped at 30 pages"
+    except Exception as exc:
+        complete = False
+        note = f"error {exc}"[:500]
+    return {"pages": pages, "complete": complete, "note": note}
+
+
+def _store_subaward_pages(con, generated_id: str, prime_award_id: str, prime_name: str, pulled: dict) -> None:
+    fetched = 0
+    for query_id, status, body, payload in pulled["pages"]:
+        _record_query(con, query_id, "/api/v2/subawards/", payload, status, generated_id)
+        if status != 200 or not isinstance(body, dict):
+            break
+        fetched += 1
+        for row in body.get("results") or []:
+            sub_id = row.get("subaward_number")
+            amount = row.get("amount")
+            action = row.get("action_date")
+            sub_name = row.get("recipient_name")
+            report_id = row.get("id")
+            identity = report_id if report_id is not None else f"{sub_id}|{sub_name}|{amount}|{action}|{row.get('description')}"
+            key = hashlib.sha1(f"{generated_id}|{identity}".encode()).hexdigest()[:20]
+            con.execute(
+                """
+                INSERT INTO subawards (
+                    subaward_key, prime_generated_internal_id, prime_award_id, prime_recipient_name,
+                    subaward_id, subrecipient_name, amount, action_date, description,
+                    source, source_url, query_id
+                )
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                WHERE NOT EXISTS (SELECT 1 FROM subawards WHERE subaward_key = ?)
+                """,
+                [
+                    key,
+                    generated_id,
+                    prime_award_id,
+                    prime_name,
+                    sub_id,
+                    sub_name,
+                    amount,
+                    action,
+                    row.get("description"),
+                    "prime_award_subawards",
+                    f"https://www.usaspending.gov/award/{generated_id}",
+                    query_id,
+                    key,
+                ],
+            )
+    if not pulled["complete"]:
+        return
+    con.execute("DELETE FROM subaward_fetches WHERE generated_internal_id = ?", [generated_id])
+    con.execute(
+        "INSERT INTO subaward_fetches VALUES (?, ?, ?, ?)",
+        [generated_id, fetched, True, pulled["note"]],
+    )
+
+
+def fetch_unexpanded_subawards(con, refresh: bool = False, workers: int = 6) -> int:
+    """Request prime subaward pages for every award that does not yet have a finished pull."""
+    con.execute("DELETE FROM subaward_fetches WHERE NOT coalesce(complete, false)")
+    pending = con.execute(
+        """
+        SELECT a.generated_internal_id, a.award_id, a.recipient_name
+        FROM awards a
+        WHERE NOT EXISTS (
+            SELECT 1 FROM subaward_fetches f
+            WHERE f.generated_internal_id = a.generated_internal_id
+              AND coalesce(f.complete, false)
+        )
         """
     ).fetchall()
-    omitted = con.execute("SELECT count(*) FROM awards").fetchone()[0] - len(award_rows)
+    print(f"[subawards] fetching pages for {len(pending)} primes", flush=True)
+    if not pending:
+        return 0
+    done = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(_pull_subaward_pages, generated_id, refresh): (generated_id, award_id, recipient_name)
+            for generated_id, award_id, recipient_name in pending
+        }
+        for future in as_completed(futures):
+            generated_id, award_id, recipient_name = futures[future]
+            pulled = future.result()
+            _store_subaward_pages(con, generated_id, award_id or "", recipient_name or "", pulled)
+            done += 1
+            if done == 1 or done % 25 == 0 or done == len(pending):
+                print(f"[subawards] stored {done}/{len(pending)} complete={pulled['complete']}", flush=True)
+    return done
+
+
+def _award_detail(generated_id: str) -> dict:
+    key = f"award-detail-{generated_id}"
+    with _cache_lock:
+        cached = _cache_get(key)
+    if isinstance(cached, dict) and isinstance(cached.get("body"), dict) and cached.get("status") not in {0, None}:
+        return cached["body"]
+    import urllib.error
+    import urllib.request
+
+    request = urllib.request.Request(
+        f"{API}/api/v2/awards/{generated_id}/",
+        headers={"Accept": "application/json", "User-Agent": "usaid-files-ledger/1.0"},
+    )
+    status = 0
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            body = json.load(response)
+            status = getattr(response, "status", 200)
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        body = {"error": exc.read().decode("utf-8", "replace")[:500]}
+    except Exception as exc:
+        body = {"error": str(exc)}
+        status = 0
+    if status != 0:
+        with _cache_lock:
+            _cache_put(key, {"status": status, "body": body})
+    return body if isinstance(body, dict) else {}
+
+
+def _office_name(detail: dict, agency_key: str) -> str | None:
+    agency = detail.get(agency_key)
+    if not isinstance(agency, dict):
+        return None
+    name = agency.get("office_agency_name")
+    if not isinstance(name, str):
+        return None
+    name = " ".join(name.split())
+    return name or None
+
+
+def backfill_awarding_offices(con, workers: int = 8) -> tuple[int, int]:
+    """Fill Awarding Office from award detail. The search field is blank on these awards."""
+    pending = [
+        row[0]
+        for row in con.execute(
+            """
+            SELECT generated_internal_id FROM awards
+            WHERE nullif(trim(awarding_office), '') IS NULL
+            """
+        ).fetchall()
+    ]
+    print(f"[offices] fetching award detail for {len(pending)} awards", flush=True)
+    filled = 0
+    if not pending:
+        total = con.execute("SELECT count(*) FROM awards").fetchone()[0]
+        populated = con.execute(
+            "SELECT count(*) FROM awards WHERE nullif(trim(awarding_office), '') IS NOT NULL"
+        ).fetchone()[0]
+        return populated, total
+    updates: list[tuple] = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(_award_detail, generated_id): generated_id for generated_id in pending}
+        done = 0
+        for future in as_completed(futures):
+            generated_id = futures[future]
+            detail = future.result()
+            awarding = _office_name(detail, "awarding_agency")
+            funding = _office_name(detail, "funding_agency")
+            if awarding or funding:
+                updates.append((awarding, funding, generated_id))
+            done += 1
+            if done % 100 == 0 or done == len(pending):
+                print(f"[offices] read {done}/{len(pending)}", flush=True)
+    if updates:
+        con.executemany(
+            """
+            UPDATE awards
+            SET awarding_office = ?, funding_office = coalesce(?, funding_office)
+            WHERE generated_internal_id = ?
+            """,
+            updates,
+        )
+    filled = con.execute(
+        "SELECT count(*) FROM awards WHERE nullif(trim(awarding_office), '') IS NOT NULL"
+    ).fetchone()[0]
+    total = con.execute("SELECT count(*) FROM awards").fetchone()[0]
+    print(f"[offices] awarding office populated on {filled} of {total}", flush=True)
+    return filled, total
+
+
+def ensure_subaward_columns(con) -> None:
+    columns = {row[0] for row in con.execute("DESCRIBE subawards").fetchall()}
+    if "counts_in_total" not in columns:
+        con.execute("ALTER TABLE subawards ADD COLUMN counts_in_total BOOLEAN")
+    if "dedupe_status" not in columns:
+        con.execute("ALTER TABLE subawards ADD COLUMN dedupe_status VARCHAR")
+
+
+def apply_subaward_dedupe(con) -> None:
+    """Mark one counted row per subaward number and subrecipient, then drop exact duplicates.
+
+    A later FFATA report on the same prime, subaward number, and subrecipient replaces
+    earlier amounts. Leading zeros in the subaward number are ignored, so 0640.0086 and
+    640.0086 are one number. Rows that still share a prime, subrecipient, amount, action
+    date, and description are one report stored twice.
+    """
+    ensure_subaward_columns(con)
+    con.execute(
+        r"""
+        UPDATE subawards
+        SET counts_in_total = flags.counts_in_total,
+            dedupe_status = flags.dedupe_status
+        FROM (
+            WITH normed AS (
+                SELECT
+                    subaward_key,
+                    prime_generated_internal_id,
+                    source,
+                    upper(trim(regexp_replace(coalesce(subaward_id, ''), '\s+', '', 'g'))) AS raw_id,
+                    upper(trim(regexp_replace(coalesce(subrecipient_name, ''), '\s+', ' ', 'g'))) AS sub_name,
+                    amount,
+                    action_date,
+                    upper(trim(regexp_replace(coalesce(description, ''), '\s+', ' ', 'g'))) AS description_norm,
+                    CASE
+                        WHEN upper(trim(regexp_replace(coalesce(subaward_id, ''), '\s+', '', 'g'))) = '' THEN ''
+                        WHEN ltrim(upper(trim(regexp_replace(coalesce(subaward_id, ''), '\s+', '', 'g'))), '0') = ''
+                            THEN upper(trim(regexp_replace(coalesce(subaward_id, ''), '\s+', '', 'g')))
+                        ELSE ltrim(upper(trim(regexp_replace(coalesce(subaward_id, ''), '\s+', '', 'g'))), '0')
+                    END AS canon_id
+                FROM subawards
+            ),
+            ranked AS (
+                SELECT *,
+                    row_number() OVER (
+                        PARTITION BY prime_generated_internal_id, source,
+                            CASE WHEN canon_id = '' THEN subaward_key ELSE canon_id END,
+                            sub_name
+                        ORDER BY action_date DESC NULLS LAST, amount DESC NULLS LAST, subaward_key
+                    ) AS revision_rank,
+                    first_value(amount) OVER (
+                        PARTITION BY prime_generated_internal_id, source,
+                            CASE WHEN canon_id = '' THEN subaward_key ELSE canon_id END,
+                            sub_name
+                        ORDER BY action_date DESC NULLS LAST, amount DESC NULLS LAST, subaward_key
+                    ) AS kept_amount,
+                    first_value(action_date) OVER (
+                        PARTITION BY prime_generated_internal_id, source,
+                            CASE WHEN canon_id = '' THEN subaward_key ELSE canon_id END,
+                            sub_name
+                        ORDER BY action_date DESC NULLS LAST, amount DESC NULLS LAST, subaward_key
+                    ) AS kept_date
+                FROM normed
+            ),
+            latest AS (
+                SELECT *,
+                    row_number() OVER (
+                        PARTITION BY prime_generated_internal_id, source, sub_name, amount, action_date,
+                            CASE WHEN description_norm = '' THEN canon_id ELSE description_norm END
+                        ORDER BY canon_id, subaward_key
+                    ) AS dup_rank
+                FROM ranked
+                WHERE revision_rank = 1
+            )
+            SELECT
+                ranked.subaward_key,
+                (
+                    ranked.revision_rank = 1
+                    AND coalesce(latest.dup_rank, 1) = 1
+                    AND coalesce(ranked.amount, 0) > 0
+                    AND ranked.raw_id <> 'VOID'
+                ) AS counts_in_total,
+                CASE
+                    WHEN NOT (coalesce(ranked.amount, 0) > 0 AND ranked.raw_id <> 'VOID') THEN 'excluded'
+                    WHEN ranked.revision_rank > 1
+                         AND ranked.amount IS NOT DISTINCT FROM ranked.kept_amount
+                         AND ranked.action_date IS NOT DISTINCT FROM ranked.kept_date THEN 'exact_duplicate'
+                    WHEN ranked.revision_rank > 1 THEN 'older_revision'
+                    WHEN coalesce(latest.dup_rank, 1) > 1 THEN 'exact_duplicate'
+                    ELSE 'counted'
+                END AS dedupe_status
+            FROM ranked
+            LEFT JOIN latest USING (subaward_key)
+        ) flags
+        WHERE subawards.subaward_key = flags.subaward_key
+        """
+    )
+    counted = con.execute("SELECT count(*) FROM subawards WHERE counts_in_total").fetchone()[0]
+    print(f"[subawards] {counted} lines count toward totals", flush=True)
+
+
+def write_public_notes(con) -> None:
+    awards = con.execute("SELECT count(*) FROM awards").fetchone()[0]
+    complete = con.execute(
+        "SELECT count(*) FROM subaward_fetches WHERE coalesce(complete, false)"
+    ).fetchone()[0]
+    prime_lines = con.execute(
+        "SELECT count(*) FROM subawards WHERE source = 'prime_award_subawards'"
+    ).fetchone()[0]
+    raw_amount = con.execute(
+        """
+        SELECT coalesce(sum(amount), 0) FROM subawards
+        WHERE source = 'prime_award_subawards'
+          AND coalesce(amount, 0) > 0
+          AND upper(coalesce(subaward_id, '')) <> 'VOID'
+        """
+    ).fetchone()[0]
+    deduped_amount = con.execute(
+        """
+        SELECT coalesce(sum(amount), 0) FROM subawards
+        WHERE source = 'prime_award_subawards' AND counts_in_total
+        """
+    ).fetchone()[0]
+    counted = con.execute(
+        """
+        SELECT count(*) FROM subawards
+        WHERE source = 'prime_award_subawards' AND counts_in_total
+        """
+    ).fetchone()[0]
+    with_office = con.execute(
+        "SELECT count(*) FROM awards WHERE nullif(trim(awarding_office), '') IS NOT NULL"
+    ).fetchone()[0]
+    con.execute(
+        """
+        DELETE FROM source_notes
+        WHERE note_id IN ('subaward-scope', 'subaward-dedupe', 'awarding-office')
+        """
+    )
     con.execute(
         "INSERT INTO source_notes VALUES (?, ?, ?)",
         [
             "subaward-scope",
             "subawards",
             (
-                "Prime-to-subrecipient lines were requested for every in-scope award when a recipient has "
-                f"120 or fewer USAID awards, otherwise for that recipient's 40 largest awards by Award Amount "
-                f"and any award whose ID appears in a USAID File. {omitted} prime award(s) were not expanded. "
-                "Subawards where a named recipient is the sub-awardee come from a separate USAspending search "
-                "and are not limited by that rule. Amounts of 0 and subaward ids of VOID are stored and omitted from the flow diagram."
+                f"Prime-to-subrecipient lines were requested for all {awards} loaded prime awards. "
+                f"{complete} of those requests finished. {prime_lines} prime-subaward rows are stored. "
+                "Subawards where a named recipient is the sub-awardee come from a separate USAspending search. "
+                "Amounts of 0 and subaward ids of VOID are stored and left out of the counted total."
             ),
         ],
     )
-    print(f"[awards] fetching subaward lines for {len(award_rows)} of the loaded prime awards", flush=True)
-    for index, (generated_id, award_id, recipient_name) in enumerate(award_rows, start=1):
-        if index == 1 or index % 25 == 0:
-            print(f"[awards] subawards {index}/{len(award_rows)}", flush=True)
-        _subawards_for_prime(con, generated_id, award_id, recipient_name, refresh)
+    con.execute(
+        "INSERT INTO source_notes VALUES (?, ?, ?)",
+        [
+            "subaward-dedupe",
+            "subawards",
+            (
+                "FFATA resubmissions are not added together. For each prime award, subaward number, and "
+                "subrecipient, the counted amount is the latest action date. A leading zero in the subaward "
+                "number does not make a second subaward. An exact duplicate is a second row with the same "
+                f"prime, subrecipient, amount, action date, and description. Positive prime-subaward lines sum "
+                f"to {raw_amount} as filed and {deduped_amount} after that rule ({counted} counted rows). "
+                "The flow diagram uses the counted amount. Both figures are shown."
+            ),
+        ],
+    )
+    con.execute(
+        "INSERT INTO source_notes VALUES (?, ?, ?)",
+        [
+            "awarding-office",
+            "awarding_office",
+            (
+                "USAspending's award search returns Awarding Office blank for these awards. "
+                f"The office stored here is awarding_agency.office_agency_name from GET /api/v2/awards/{{id}}/. "
+                f"It is populated on {with_office} of {awards} prime awards. Funding Office is the same field "
+                "on funding_agency when the detail record has it."
+            ),
+        ],
+    )

@@ -44,6 +44,7 @@ export function FilterBar({
     programs: FilterOption[];
     awardTypes: FilterOption[];
     documents: FilterOption[];
+    offices: FilterOption[];
   };
 }) {
   return (
@@ -54,6 +55,7 @@ export function FilterBar({
       <SelectField label="Recipient" name="recipient" value={filters.recipient} options={options.recipients} />
       <SelectField label="Program named in a file" name="program" value={filters.program} options={options.programs} hint="Co-mention with the recipient. Not a CFDA or program code." />
       <SelectField label="Award type group" name="awardType" value={filters.awardType} options={options.awardTypes} />
+      <SelectField label="Awarding office" name="office" value={filters.office} options={options.offices} hint="Bureau or mission from the award detail record." />
       <SelectField label="File that names the recipient" name="document" value={filters.document} options={options.documents} />
       <label className="flex flex-col gap-1 text-xs text-muted-foreground">
         <span>Award ID, recipient, or description</span>

@@ -25,6 +25,7 @@ function paramsFor(filters: Filters, extra?: Record<string, string | number | nu
     program: filters.program || null,
     awardType: filters.awardType || null,
     document: filters.document || null,
+    office: filters.office || null,
     q: filters.q ? likePattern(filters.q) : null,
     ...extra,
   };
@@ -35,6 +36,7 @@ const AWARD_PREDICATE = `
   AND ($country IS NULL OR a.place_country_code = $country)
   AND ($recipient IS NULL OR a.recipient_key = $recipient)
   AND ($awardType IS NULL OR a.award_type_group = $awardType)
+  AND ($office IS NULL OR nullif(trim(a.awarding_office), '') = $office)
   AND ($q IS NULL OR a.recipient_name ILIKE $q ESCAPE '!' OR a.award_id ILIKE $q ESCAPE '!' OR coalesce(a.description, '') ILIKE $q ESCAPE '!')
   AND ($document IS NULL OR EXISTS (
     SELECT 1
@@ -67,7 +69,7 @@ const AWARD_PREDICATE = `
 `;
 
 export async function overview() {
-  const [counts, totals, timeTotals, top, checks, filesWithoutAmounts] = await Promise.all([
+  const [counts, totals, timeTotals, top, checks, filesWithoutAmounts, subawardTotals] = await Promise.all([
     query<Record<string, unknown>>(`
       SELECT
         (SELECT count(*) FROM documents) AS documents,
@@ -140,6 +142,19 @@ export async function overview() {
           WHERE a.doc_id = d.doc_id AND a.amount_usd IS NOT NULL
         )
     `),
+    query<Record<string, unknown>>(`
+      SELECT
+        coalesce(sum(amount) FILTER (
+          WHERE coalesce(amount, 0) > 0 AND upper(coalesce(subaward_id, '')) <> 'VOID'
+        ), 0) AS raw_amount,
+        coalesce(sum(amount) FILTER (WHERE counts_in_total), 0) AS deduped_amount,
+        count(*) FILTER (
+          WHERE coalesce(amount, 0) > 0 AND upper(coalesce(subaward_id, '')) <> 'VOID'
+        ) AS raw_lines,
+        count(*) FILTER (WHERE counts_in_total) AS deduped_lines
+      FROM subawards
+      WHERE source = 'prime_award_subawards'
+    `),
   ]);
   return {
     counts: counts[0] ?? {},
@@ -148,6 +163,7 @@ export async function overview() {
     top,
     checks: checks[0] ?? {},
     filesWithoutAmounts: filesWithoutAmounts[0] ?? {},
+    subawardTotals: subawardTotals[0] ?? {},
   };
 }
 
@@ -215,6 +231,17 @@ export async function sankeyGraph() {
       nodes.push({ id, label });
     }
   };
+  const officeTotals = new Map<string, number>();
+  for (const row of primes) {
+    if (!topKeys.has(row.recipient_key) || !row.office) continue;
+    officeTotals.set(row.office, (officeTotals.get(row.office) ?? 0) + Number(row.amount ?? 0));
+  }
+  const topOffices = new Set(
+    [...officeTotals.entries()]
+      .sort((left, right) => right[1] - left[1])
+      .slice(0, 12)
+      .map(([office]) => office),
+  );
   let otherPrime = 0;
   for (const row of primes) {
     const amount = Number(row.amount ?? 0);
@@ -224,11 +251,15 @@ export async function sankeyGraph() {
     }
     const primeId = `prime:${row.recipient_key}`;
     addNode(primeId, row.recipient_name);
-    if (row.office) {
+    if (row.office && topOffices.has(row.office)) {
       const officeId = `office:${row.office}`;
       addNode(officeId, row.office);
       links.push({ source: "agency", target: officeId, value: amount });
       links.push({ source: officeId, target: primeId, value: amount });
+    } else if (row.office) {
+      addNode("office:other", "Other awarding offices");
+      links.push({ source: "agency", target: "office:other", value: amount });
+      links.push({ source: "office:other", target: primeId, value: amount });
     } else {
       links.push({ source: "agency", target: primeId, value: amount });
     }
@@ -247,8 +278,7 @@ export async function sankeyGraph() {
         FROM subawards s
         JOIN awards a ON a.generated_internal_id = s.prime_generated_internal_id
         WHERE s.source = 'prime_award_subawards'
-          AND s.amount > 0
-          AND upper(coalesce(s.subaward_id, '')) <> 'VOID'
+          AND s.counts_in_total
           AND a.recipient_key IN (${keySql})
         GROUP BY 1, 2
         `,
@@ -329,7 +359,7 @@ export async function sankeyGraph() {
         LEFT JOIN subaward_fetches f ON f.generated_internal_id = a.generated_internal_id
         LEFT JOIN (
           SELECT prime_generated_internal_id,
-                 sum(amount) FILTER (WHERE amount > 0 AND upper(coalesce(subaward_id, '')) <> 'VOID') AS positive_amount,
+                 sum(amount) FILTER (WHERE counts_in_total) AS positive_amount,
                  sum(amount) FILTER (WHERE upper(coalesce(subaward_id, '')) = 'VOID' AND amount > 0) AS void_amount
           FROM subawards
           WHERE source = 'prime_award_subawards'
@@ -464,6 +494,35 @@ export async function listRecipients(filters: Filters, limit = 500) {
   );
 }
 
+export async function awardingOffices() {
+  const [rows, coverage] = await Promise.all([
+    query<{ office: string; awards: number; recipients: number; amount: number }>(`
+      WITH ${MATCHED}
+      SELECT
+        nullif(trim(a.awarding_office), '') AS office,
+        count(*) AS awards,
+        count(DISTINCT a.recipient_key) AS recipients,
+        sum(a.award_amount) AS amount
+      FROM awards a
+      JOIN matched m USING (recipient_key)
+      WHERE m.include_in_totals
+        AND nullif(trim(a.awarding_office), '') IS NOT NULL
+      GROUP BY 1
+      ORDER BY 4 DESC NULLS LAST
+    `),
+    query<{ awards: number; with_office: number }>(`
+      WITH ${MATCHED}
+      SELECT
+        count(*) AS awards,
+        count(nullif(trim(a.awarding_office), '')) AS with_office
+      FROM awards a
+      JOIN matched m USING (recipient_key)
+      WHERE m.include_in_totals
+    `),
+  ]);
+  return { rows, coverage: coverage[0] ?? { awards: 0, with_office: 0 } };
+}
+
 export async function filterOptions(): Promise<{
   years: FilterOption[];
   countries: FilterOption[];
@@ -472,8 +531,9 @@ export async function filterOptions(): Promise<{
   programs: FilterOption[];
   awardTypes: FilterOption[];
   documents: FilterOption[];
+  offices: FilterOption[];
 }> {
-  const [years, countries, docCountries, recipients, programs, awardTypes, documents] = await Promise.all([
+  const [years, countries, docCountries, recipients, programs, awardTypes, documents, offices] = await Promise.all([
     query<{ fiscal_year: number }>(`
       SELECT DISTINCT fiscal_year FROM awards
       WHERE fiscal_year IS NOT NULL
@@ -512,6 +572,13 @@ export async function filterOptions(): Promise<{
     query<{ doc_id: string; title: string }>(`
       SELECT doc_id, title FROM documents ORDER BY release_ordinal
     `),
+    query<{ office: string; awards: number }>(`
+      SELECT nullif(trim(awarding_office), '') AS office, count(*) AS awards
+      FROM awards
+      WHERE nullif(trim(awarding_office), '') IS NOT NULL
+      GROUP BY 1
+      ORDER BY 2 DESC, 1
+    `),
   ]);
   return {
     years: years.map((row) => ({ value: String(row.fiscal_year), label: String(row.fiscal_year) })),
@@ -527,6 +594,7 @@ export async function filterOptions(): Promise<{
     programs: programs.map((row) => ({ value: row.entity_id, label: row.name })),
     awardTypes: awardTypes.map((row) => ({ value: row.award_type_group, label: row.award_type_group })),
     documents: documents.map((row) => ({ value: row.doc_id, label: row.title })),
+    offices: offices.map((row) => ({ value: row.office, label: `${row.office} (${row.awards})` })),
   };
 }
 
@@ -536,7 +604,7 @@ export async function recipientProfile(recipientKey: string) {
     { key: recipientKey },
   );
   if (!matches.length) return null;
-  const [awards, spending, outgoing, incoming, mentions, amounts, yearly] = await Promise.all([
+  const [awards, spending, outgoing, incoming, mentions, amounts, yearly, outgoingTotals] = await Promise.all([
     query<Record<string, unknown>>(
       `
       SELECT * FROM awards
@@ -610,8 +678,35 @@ export async function recipientProfile(recipientKey: string) {
       { key: recipientKey },
     ),
     spendingByYear(recipientKey),
+    query<Record<string, unknown>>(
+      `
+      SELECT
+        coalesce(sum(s.amount) FILTER (
+          WHERE coalesce(s.amount, 0) > 0 AND upper(coalesce(s.subaward_id, '')) <> 'VOID'
+        ), 0) AS raw_amount,
+        coalesce(sum(s.amount) FILTER (WHERE s.counts_in_total), 0) AS deduped_amount,
+        count(*) FILTER (
+          WHERE coalesce(s.amount, 0) > 0 AND upper(coalesce(s.subaward_id, '')) <> 'VOID'
+        ) AS raw_lines,
+        count(*) FILTER (WHERE s.counts_in_total) AS deduped_lines
+      FROM subawards s
+      JOIN awards a ON a.generated_internal_id = s.prime_generated_internal_id
+      WHERE a.recipient_key = $key AND s.source = 'prime_award_subawards'
+      `,
+      { key: recipientKey },
+    ),
   ]);
-  return { matches, awards, spending, outgoing, incoming, mentions, amounts, yearly };
+  return {
+    matches,
+    awards,
+    spending,
+    outgoing,
+    incoming,
+    mentions,
+    amounts,
+    yearly,
+    outgoingTotals: outgoingTotals[0] ?? {},
+  };
 }
 
 export async function listDocuments(term: string) {
