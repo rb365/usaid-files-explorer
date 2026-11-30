@@ -1,0 +1,805 @@
+"""Pull USAID prime awards and subawards for recipients named in the files.
+
+Money figures are copied from USAspending fields. This module does not
+allocate, prorate, or otherwise estimate dollars.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from datetime import date, datetime, timezone
+
+import pycountry
+
+from usaid_ledger.config import (
+    AWARD_WINDOW_END,
+    AWARD_WINDOW_START,
+    AWARDING_AGENCY,
+    CACHE,
+    TOTALS_CONFIDENCE,
+)
+from usaid_ledger.gazetteer import ORGANIZATIONS
+from usaid_ledger.http_util import api_post, browser_get
+
+API = "https://api.usaspending.gov"
+AWARD_GROUPS = [
+    ("grants", ["02", "03", "04", "05"], "grants"),
+    ("contracts", ["A", "B", "C", "D"], "contracts"),
+    ("idvs", ["IDV_A", "IDV_B", "IDV_B_A", "IDV_B_B", "IDV_B_C", "IDV_C", "IDV_D", "IDV_E"], "idvs"),
+    ("loans", ["07", "08"], "loans"),
+    ("other_financial_assistance", ["06", "10"], "other"),
+    ("direct_payments", ["09", "11", "-1"], "direct_payments"),
+]
+SUB_GROUPS = [
+    (
+        "assistance",
+        ["02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "-1"],
+    ),
+    (
+        "procurement",
+        ["A", "B", "C", "D", "IDV_A", "IDV_B", "IDV_B_A", "IDV_B_B", "IDV_B_C", "IDV_C", "IDV_D", "IDV_E"],
+    ),
+]
+AWARD_FIELDS = [
+    "Award ID",
+    "Recipient Name",
+    "Recipient UEI",
+    "Award Amount",
+    "Total Outlays",
+    "Description",
+    "Award Type",
+    "Awarding Agency",
+    "Awarding Sub Agency",
+    "Awarding Office",
+    "Funding Agency",
+    "Funding Sub Agency",
+    "Funding Office",
+    "Start Date",
+    "End Date",
+    "Base Obligation Date",
+    "Place of Performance Country Code",
+    "CFDA Number",
+    "generated_internal_id",
+]
+GAZETTEER_BY_ID = {f"organization:{org['id']}": org for org in ORGANIZATIONS}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _qid(payload: dict) -> str:
+    raw = json.dumps(payload, sort_keys=True)
+    return hashlib.sha1(raw.encode()).hexdigest()[:16]
+
+
+def _recipient_key(name: str | None, uei: str | None) -> str:
+    if uei:
+        return f"uei:{uei}"
+    slug = re.sub(r"[^A-Z0-9]+", "-", (name or "UNKNOWN").upper()).strip("-")
+    return f"name:{slug}"
+
+
+def _fiscal_year(value: str | None) -> int | None:
+    if not value:
+        return None
+    try:
+        parsed = date.fromisoformat(value[:10])
+    except ValueError:
+        return None
+    return parsed.year + 1 if parsed.month >= 10 else parsed.year
+
+
+def _country_name(code: str | None) -> str | None:
+    if not code:
+        return None
+    code = code.strip().upper()
+    try:
+        if len(code) == 3:
+            found = pycountry.countries.get(alpha_3=code)
+        elif len(code) == 2:
+            found = pycountry.countries.get(alpha_2=code)
+        else:
+            found = None
+    except Exception:
+        found = None
+    return found.name if found else None
+
+
+def _cache_get(key: str):
+    path = CACHE / "usaspending" / f"{key}.json"
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
+    return None
+
+
+def _cache_put(key: str, payload: dict) -> None:
+    folder = CACHE / "usaspending"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{key}.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _post(endpoint: str, payload: dict, refresh: bool) -> tuple[int, dict | str, str]:
+    query_id = _qid({"endpoint": endpoint, "payload": payload})
+    if not refresh:
+        cached = _cache_get(query_id)
+        if cached is not None:
+            return cached["status"], cached["body"], query_id
+    status, body = api_post(API + endpoint, payload)
+    _cache_put(query_id, {"status": status, "body": body, "endpoint": endpoint, "payload": payload})
+    return status, body, query_id
+
+
+def _record_query(con, query_id: str, endpoint: str, payload: dict, status: int, note: str) -> None:
+    con.execute(
+        """
+        INSERT INTO award_queries
+        SELECT ?, ?, ?, ?, ?, ?
+        WHERE NOT EXISTS (SELECT 1 FROM award_queries WHERE query_id = ?)
+        """,
+        [query_id, endpoint, json.dumps(payload), status, _now(), note, query_id],
+    )
+
+
+def _base_filters(recipient_name: str, agency_role: str) -> dict:
+    return {
+        "agencies": [{"type": agency_role, "tier": "toptier", "name": AWARDING_AGENCY}],
+        "recipient_search_text": [recipient_name],
+        "time_period": [{"start_date": AWARD_WINDOW_START, "end_date": AWARD_WINDOW_END}],
+    }
+
+
+def _accepted_names(org: dict, refresh: bool) -> list[str]:
+    found = []
+    patterns = [re.compile(pattern) for pattern in org.get("recipient_patterns") or []]
+    searches = org.get("search") or [org["name"]]
+    for text in searches:
+        status, body, _ = _post(
+            "/api/v2/autocomplete/recipient/",
+            {"search_text": text, "limit": 25},
+            refresh,
+        )
+        if status != 200 or not isinstance(body, dict):
+            continue
+        for row in body.get("results") or []:
+            name = (row.get("recipient_name") or "").strip()
+            if not name:
+                continue
+            upper = name.upper()
+            if patterns and not any(_pattern_accepts(pattern, upper) for pattern in patterns):
+                continue
+            if not patterns and _norm(name) != _norm(text):
+                continue
+            if name not in found:
+                found.append(name)
+    if not found and patterns:
+        # Autocomplete sometimes misses a legal name that the award index still has.
+        # Read recipient names off the first award page and keep only pattern matches.
+        for text in searches:
+            if len(text) < 6:
+                continue
+            for group, codes, _count_key in AWARD_GROUPS[:2]:
+                payload = {
+                    "filters": {**_base_filters(text, "awarding"), "award_type_codes": codes},
+                    "fields": ["Recipient Name"],
+                    "limit": 50,
+                    "page": 1,
+                    "sort": "Award Amount",
+                    "order": "desc",
+                    "subawards": False,
+                }
+                status, body, _ = _post("/api/v2/search/spending_by_award/", payload, refresh)
+                if status != 200 or not isinstance(body, dict):
+                    continue
+                for item in body.get("results") or []:
+                    name = (item.get("Recipient Name") or "").strip()
+                    if name and any(_pattern_accepts(pattern, name.upper()) for pattern in patterns) and name not in found:
+                        found.append(name)
+                if found:
+                    break
+            if found:
+                break
+    return found
+
+
+def _norm(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", value.lower()).strip()
+
+
+_LEGAL_REST = re.compile(
+    r"^(?:,?\s+(?:INC\.?|INCORPORATED|L\.L\.C\.|LLC|LTD\.?|LIMITED|CORP\.?|CORPORATION|LP|LLP))*$"
+)
+
+
+def _pattern_accepts(pattern: re.Pattern[str], upper_name: str) -> bool:
+    match = pattern.search(upper_name)
+    if not match:
+        return False
+    if pattern.pattern.endswith("$"):
+        return True
+    # A trailing word-boundary pattern may take a legal suffix and nothing else,
+    # so "Freedom House" does not become "Freedom House Mini Mart".
+    if pattern.pattern.endswith(r"\b"):
+        return _LEGAL_REST.fullmatch(upper_name[match.end() :]) is not None
+    return True
+
+
+def _page_awards(con, recipient_name: str, agency_role: str, refresh: bool) -> list[dict]:
+    filters = _base_filters(recipient_name, agency_role)
+    status, body, query_id = _post("/api/v2/search/spending_by_award_count/", {"filters": filters}, refresh)
+    _record_query(con, query_id, "/api/v2/search/spending_by_award_count/", {"filters": filters}, status, recipient_name)
+    counts = body.get("results") if status == 200 and isinstance(body, dict) else {}
+    rows = []
+    for group, codes, count_key in AWARD_GROUPS:
+        if not counts or not counts.get(count_key):
+            continue
+        page = 1
+        while page <= 80:
+            payload = {
+                "filters": {**filters, "award_type_codes": codes},
+                "fields": AWARD_FIELDS,
+                "limit": 100,
+                "page": page,
+                "sort": "Award Amount",
+                "order": "desc",
+                "subawards": False,
+            }
+            status, body, query_id = _post("/api/v2/search/spending_by_award/", payload, refresh)
+            _record_query(con, query_id, "/api/v2/search/spending_by_award/", payload, status, f"{recipient_name} {group} p{page}")
+            if status != 200 or not isinstance(body, dict):
+                con.execute(
+                    "INSERT INTO source_notes VALUES (?, ?, ?)",
+                    [
+                        f"award-page-{query_id}",
+                        "usaspending_award_page",
+                        f"{recipient_name} {group} page {page} returned {status}: {str(body)[:500]}",
+                    ],
+                )
+                break
+            batch = body.get("results") or []
+            for item in batch:
+                if (item.get("Recipient Name") or "").upper() != recipient_name.upper():
+                    continue
+                item["_query_id"] = query_id
+                item["_group"] = group
+                item["_role"] = agency_role
+                rows.append(item)
+            if not body.get("page_metadata", {}).get("hasNext") or not batch:
+                break
+            page += 1
+        if page > 80:
+            con.execute(
+                "INSERT INTO source_notes VALUES (?, ?, ?)",
+                [
+                    f"cap-{agency_role}-{recipient_name}-{group}",
+                    "award_page_cap",
+                    f"Stopped after 80 pages for {recipient_name} {group} ({agency_role} agency).",
+                ],
+            )
+    return rows
+
+
+def _spending_over_time(con, recipient_name: str, recipient_key: str, refresh: bool) -> None:
+    payload = {"group": "fiscal_year", "filters": _base_filters(recipient_name, "awarding")}
+    status, body, query_id = _post("/api/v2/search/spending_over_time/", payload, refresh)
+    _record_query(con, query_id, "/api/v2/search/spending_over_time/", payload, status, recipient_name)
+    if status != 200 or not isinstance(body, dict):
+        return
+    for row in body.get("results") or []:
+        year = int(row["time_period"]["fiscal_year"])
+        con.execute(
+            """
+            INSERT INTO obligations_by_year VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                recipient_key,
+                recipient_name,
+                year,
+                row.get("aggregated_amount"),
+                row.get("Contract_Obligations"),
+                row.get("Grant_Obligations"),
+                row.get("Idv_Obligations"),
+                row.get("Loan_Obligations"),
+                row.get("Direct_Obligations"),
+                row.get("Other_Obligations"),
+                query_id,
+            ],
+        )
+
+
+def _insert_award(con, item: dict) -> None:
+    award_key = item.get("generated_internal_id")
+    if not award_key:
+        return
+    existing = con.execute(
+        "SELECT usaid_role FROM awards WHERE generated_internal_id = ?",
+        [award_key],
+    ).fetchone()
+    role = "both" if existing and existing[0] != item["_role"] else item["_role"]
+    if existing and existing[0] == item["_role"]:
+        return
+    if existing and existing[0] != item["_role"]:
+        con.execute(
+            "UPDATE awards SET usaid_role = 'both' WHERE generated_internal_id = ?",
+            [award_key],
+        )
+        return
+    uei = item.get("Recipient UEI") or None
+    name = item.get("Recipient Name")
+    base = item.get("Base Obligation Date")
+    code = item.get("Place of Performance Country Code")
+    con.execute(
+        """
+        INSERT INTO awards VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        )
+        """,
+        [
+            award_key,
+            item.get("Award ID"),
+            name,
+            uei,
+            _recipient_key(name, uei),
+            item.get("Award Amount"),
+            item.get("Total Outlays"),
+            "Award Amount",
+            item.get("Description"),
+            item.get("Award Type"),
+            item["_group"],
+            item.get("Awarding Agency"),
+            item.get("Awarding Sub Agency"),
+            item.get("Awarding Office"),
+            item.get("Funding Agency"),
+            item.get("Funding Sub Agency"),
+            item.get("Funding Office"),
+            item.get("Start Date"),
+            item.get("End Date"),
+            base,
+            _fiscal_year(base),
+            code,
+            _country_name(code),
+            item.get("CFDA Number"),
+            role if not existing else "both",
+            item.get("_query_id"),
+            f"https://www.usaspending.gov/award/{award_key}",
+        ],
+    )
+
+
+def _subawards_for_prime(con, generated_id: str, prime_award_id: str, prime_name: str, refresh: bool) -> None:
+    page = 1
+    fetched = 0
+    complete = False
+    note = "no subaward pages returned"
+    while page <= 30:
+        payload = {
+            "order": "desc",
+            "limit": 100,
+            "page": page,
+            "sort": "amount",
+            "award_id": generated_id,
+        }
+        status, body, query_id = _post("/api/v2/subawards/", payload, refresh)
+        _record_query(con, query_id, "/api/v2/subawards/", payload, status, generated_id)
+        if status != 200 or not isinstance(body, dict):
+            note = f"page {page} returned {status}"
+            complete = False
+            break
+        fetched += 1
+        results = body.get("results") or []
+        for row in results:
+            sub_id = row.get("subaward_number")
+            amount = row.get("amount")
+            action = row.get("action_date")
+            sub_name = row.get("recipient_name")
+            key = hashlib.sha1(
+                f"{generated_id}|{sub_id}|{sub_name}|{amount}|{action}".encode()
+            ).hexdigest()[:20]
+            con.execute(
+                """
+                INSERT INTO subawards
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                WHERE NOT EXISTS (SELECT 1 FROM subawards WHERE subaward_key = ?)
+                """,
+                [
+                    key,
+                    generated_id,
+                    prime_award_id,
+                    prime_name,
+                    sub_id,
+                    sub_name,
+                    amount,
+                    action,
+                    row.get("description"),
+                    "prime_award_subawards",
+                    f"https://www.usaspending.gov/award/{generated_id}",
+                    query_id,
+                    key,
+                ],
+            )
+        meta = body.get("page_metadata") or {}
+        if not meta.get("hasNext") or not results:
+            complete = True
+            note = "pagination finished"
+            break
+        page += 1
+    else:
+        complete = False
+        note = "stopped at 30 pages"
+    con.execute(
+        """
+        INSERT INTO subaward_fetches
+        SELECT ?, ?, ?, ?
+        WHERE NOT EXISTS (SELECT 1 FROM subaward_fetches WHERE generated_internal_id = ?)
+        """,
+        [generated_id, fetched, complete, note, generated_id],
+    )
+
+
+def _subawards_as_subrecipient(con, recipient_name: str, refresh: bool) -> None:
+    for group, codes in SUB_GROUPS:
+        page = 1
+        while page <= 40:
+            payload = {
+                "filters": {**_base_filters(recipient_name, "awarding"), "award_type_codes": codes},
+                "fields": [
+                    "Sub-Award ID",
+                    "Sub-Awardee Name",
+                    "Sub-Award Amount",
+                    "Prime Award ID",
+                    "Prime Recipient Name",
+                    "Sub-Award Date",
+                    "Awarding Agency",
+                ],
+                "limit": 100,
+                "page": page,
+                "sort": "Sub-Award Amount",
+                "order": "desc",
+                "subawards": True,
+            }
+            status, body, query_id = _post("/api/v2/search/spending_by_award/", payload, refresh)
+            _record_query(con, query_id, "/api/v2/search/spending_by_award/", payload, status, f"sub {recipient_name} {group}")
+            if status != 200 or not isinstance(body, dict):
+                break
+            results = body.get("results") or []
+            for row in results:
+                if (row.get("Sub-Awardee Name") or "").upper() != recipient_name.upper():
+                    continue
+                prime_generated = row.get("prime_award_generated_internal_id")
+                sub_id = row.get("Sub-Award ID")
+                amount = row.get("Sub-Award Amount")
+                action = row.get("Sub-Award Date")
+                key = hashlib.sha1(
+                    f"subsearch|{prime_generated}|{sub_id}|{recipient_name}|{amount}|{action}".encode()
+                ).hexdigest()[:20]
+                con.execute(
+                    """
+                    INSERT INTO subawards
+                    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    WHERE NOT EXISTS (SELECT 1 FROM subawards WHERE subaward_key = ?)
+                    """,
+                    [
+                        key,
+                        prime_generated,
+                        row.get("Prime Award ID"),
+                        row.get("Prime Recipient Name"),
+                        sub_id,
+                        row.get("Sub-Awardee Name"),
+                        amount,
+                        action,
+                        None,
+                        "subrecipient_search",
+                        f"https://www.usaspending.gov/award/{prime_generated}" if prime_generated else None,
+                        query_id,
+                        key,
+                    ],
+                )
+            if not (body.get("page_metadata") or {}).get("hasNext") or not results:
+                break
+            page += 1
+
+
+def _spot_check(con) -> None:
+    rows = con.execute(
+        """
+        SELECT generated_internal_id, award_amount, total_outlays
+        FROM awards
+        WHERE award_amount IS NOT NULL
+        ORDER BY award_amount DESC
+        LIMIT 8
+        """
+    ).fetchall()
+    matched_amount = 0
+    matched_outlay = 0
+    for generated_id, amount, outlays in rows:
+        try:
+            # curl_cffi's browser impersonation receives the HTML API browser.
+            # The JSON document is what the field comparison uses.
+            import urllib.request
+            request = urllib.request.Request(
+                f"{API}/api/v2/awards/{generated_id}/",
+                headers={"Accept": "application/json", "User-Agent": "usaid-files-ledger/1.0"},
+            )
+            with urllib.request.urlopen(request, timeout=60) as response:
+                detail = json.load(response)
+        except Exception as exc:
+            detail = {"error": str(exc)}
+        obligation = detail.get("total_obligation") if isinstance(detail, dict) else None
+        outlay = detail.get("total_outlay") if isinstance(detail, dict) else None
+        amount_equal = obligation is not None and float(obligation) == float(amount)
+        outlay_equal = outlay is not None and outlays is not None and float(outlay) == float(outlays)
+        matched_amount += int(amount_equal)
+        matched_outlay += int(outlay_equal)
+        con.execute(
+            "INSERT INTO obligation_checks VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [generated_id, amount, obligation, outlays, outlay, amount_equal, outlay_equal],
+        )
+    con.execute(
+        "INSERT INTO source_notes VALUES (?, ?, ?)",
+        [
+            "obligation-spot-check",
+            "obligation_field",
+            (
+                f"On {len(rows)} high-dollar awards, USAspending Award Amount matched "
+                f"award-detail total_obligation {matched_amount} time(s), and Total Outlays "
+                f"matched total_outlay {matched_outlay} time(s). "
+                "The award table stores Award Amount and Total Outlays under those field names."
+            ),
+        ],
+    )
+
+
+def _link_identifiers(con) -> None:
+    awards = con.execute(
+        "SELECT generated_internal_id, award_id, recipient_uei FROM awards"
+    ).fetchall()
+    compact_to_awards: dict[str, list[str]] = {}
+    ueis = {}
+    for generated_id, award_id, uei in awards:
+        compact = re.sub(r"[^A-Z0-9]", "", (award_id or "").upper())
+        if len(compact) >= 8:
+            compact_to_awards.setdefault(compact, []).append(generated_id)
+        if uei:
+            ueis.setdefault(uei.upper(), []).append(generated_id)
+    identifiers = con.execute(
+        """
+        SELECT identifier_id, doc_id, page_number, sheet_name, row_number, normalized, quote
+        FROM document_identifiers
+        """
+    ).fetchall()
+    for identifier_id, doc_id, page, sheet, row, normalized, quote in identifiers:
+        for generated_id in compact_to_awards.get(normalized or "", []):
+            link_id = hashlib.sha1(f"{identifier_id}|{generated_id}".encode()).hexdigest()[:20]
+            con.execute(
+                """
+                INSERT INTO document_award_links
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                WHERE NOT EXISTS (SELECT 1 FROM document_award_links WHERE link_id = ?)
+                """,
+                [
+                    link_id,
+                    doc_id,
+                    page,
+                    sheet,
+                    row,
+                    generated_id,
+                    None,
+                    "award_id",
+                    1.0,
+                    quote,
+                    "award_id_in_document",
+                    link_id,
+                ],
+            )
+    # UEI tokens are matched only against UEIs present on loaded awards.
+    if not ueis:
+        return
+    pages = con.execute("SELECT doc_id, page_number, sheet_name, text FROM pages").fetchall()
+    uei_re = re.compile(r"\b[A-Z0-9]{12}\b")
+    for doc_id, page, sheet, text in pages:
+        if not text:
+            continue
+        for match in uei_re.finditer(text.upper()):
+            token = match.group(0)
+            if token not in ueis:
+                continue
+            start = match.start()
+            quote = re.sub(r"\s+", " ", text[max(0, start - 140) : start + 160]).strip()[:500]
+            for generated_id in ueis[token][:1]:
+                link_id = hashlib.sha1(f"uei|{doc_id}|{page}|{sheet}|{token}".encode()).hexdigest()[:20]
+                con.execute(
+                    """
+                    INSERT INTO document_award_links
+                    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    WHERE NOT EXISTS (SELECT 1 FROM document_award_links WHERE link_id = ?)
+                    """,
+                    [
+                        link_id,
+                        doc_id,
+                        page,
+                        sheet,
+                        None,
+                        generated_id,
+                        token,
+                        "uei",
+                        1.0,
+                        quote,
+                        "uei_in_document",
+                        link_id,
+                    ],
+                )
+
+
+def _foreign_assistance_note(con) -> None:
+    probes = [
+        "https://foreignassistance.gov/data-api/complete-data.json?per_page=1&page=1&funding_agency_acronym=USAID",
+        "https://api.foreignassistance.gov/data-api/complete-data.json?per_page=1&page=1",
+    ]
+    notes = []
+    for url in probes:
+        try:
+            response = browser_get(url, timeout=40)
+            notes.append(f"{url} -> {response.status_code} {response.headers.get('content-type')} {len(response.content)} bytes")
+        except Exception as exc:
+            notes.append(f"{url} -> error {exc}")
+    con.execute(
+        "INSERT INTO source_notes VALUES (?, ?, ?)",
+        [
+            "foreignassistance",
+            "foreignassistance",
+            "ForeignAssistance.gov's current site is a client application. The legacy OverseasLoansGrants "
+            "path and the OpenAPI paths embedded in the site bundle did not return a recipient-level extract "
+            "in this run. Award-level figures in the app come from USAspending. Probe results: " + " | ".join(notes),
+        ],
+    )
+
+
+def load_award_data(con, refresh: bool = False) -> None:
+    _foreign_assistance_note(con)
+    entities = con.execute(
+        """
+        SELECT e.entity_id, e.name, e.kind, count(DISTINCT m.mention_id) AS mentions
+        FROM entities e
+        JOIN mentions m ON m.entity_id = e.entity_id
+        WHERE e.resolve_awards
+        GROUP BY 1, 2, 3
+        ORDER BY mentions DESC
+        """
+    ).fetchall()
+    pattern = [row for row in entities if row[2] == "organization_pattern"][:40]
+    curated = [row for row in entities if row[2] != "organization_pattern"]
+    selected = curated + pattern
+    print(f"[awards] resolving {len(curated)} curated entities and {len(pattern)} pattern entities", flush=True)
+    loaded_recipients: set[str] = set()
+    for entity_id, name, kind, mentions in selected:
+        org = GAZETTEER_BY_ID.get(entity_id)
+        if org is None:
+            org = {
+                "name": name,
+                "search": [name],
+                "recipient_patterns": [],
+            }
+        names = _accepted_names(org, refresh)
+        print(f"[awards] {name} mentions={mentions} recipients={names}", flush=True)
+        if not names:
+            con.execute(
+                """
+                INSERT INTO entity_matches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    f"none-{entity_id}",
+                    entity_id,
+                    None,
+                    None,
+                    None,
+                    "no_usaspending_recipient",
+                    0.0,
+                    False,
+                    "Autocomplete and the award-count endpoint returned no USAID recipient under the stated name rules.",
+                ],
+            )
+            continue
+        method = "exact_name" if kind != "organization_pattern" and any(_norm(n) == _norm(name) for n in names) else "alias"
+        if kind == "organization_pattern":
+            method = "pattern_exact_name"
+        confidence = 0.95 if method == "exact_name" else 0.85 if method == "alias" else 0.90
+        # Several legal names for one file entity stay separate and are labeled.
+        if len(names) > 1 and method == "alias":
+            confidence = 0.85
+        include = confidence >= TOTALS_CONFIDENCE
+        for recipient_name in names:
+            sample_uei = None
+            for role in ("awarding", "funding"):
+                for item in _page_awards(con, recipient_name, role, refresh):
+                    _insert_award(con, item)
+                    sample_uei = sample_uei or item.get("Recipient UEI")
+            if role == "funding":
+                pass
+            key = _recipient_key(recipient_name, sample_uei)
+            # Rebuild the key from stored awards so UEI wins once known.
+            stored = con.execute(
+                """
+                SELECT recipient_uei FROM awards
+                WHERE upper(recipient_name) = upper(?) AND recipient_uei IS NOT NULL
+                LIMIT 1
+                """,
+                [recipient_name],
+            ).fetchone()
+            uei = stored[0] if stored else sample_uei
+            key = _recipient_key(recipient_name, uei)
+            match_id = hashlib.sha1(f"{entity_id}|{key}".encode()).hexdigest()[:20]
+            already = con.execute(
+                "SELECT 1 FROM entity_matches WHERE match_id = ?",
+                [match_id],
+            ).fetchone()
+            if already:
+                # Two legal-name strings can share one UEI. Keep a single match row.
+                continue
+            con.execute(
+                "INSERT INTO entity_matches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    match_id,
+                    entity_id,
+                    recipient_name,
+                    uei,
+                    key,
+                    method,
+                    confidence,
+                    include,
+                    f"USAspending recipient name matched gazetteer rule for entity '{name}'. Search window {AWARD_WINDOW_START} to {AWARD_WINDOW_END}. Agency filter {AWARDING_AGENCY}.",
+                ],
+            )
+            if recipient_name not in loaded_recipients:
+                loaded_recipients.add(recipient_name)
+                con.execute("DELETE FROM obligations_by_year WHERE recipient_key = ?", [key])
+                _spending_over_time(con, recipient_name, key, refresh)
+                _subawards_as_subrecipient(con, recipient_name, refresh)
+    _spot_check(con)
+    _link_identifiers(con)
+    award_rows = con.execute(
+        """
+        WITH counts AS (
+            SELECT recipient_key, count(*) AS n FROM awards GROUP BY 1
+        ),
+        ranked AS (
+            SELECT a.generated_internal_id, a.award_id, a.recipient_name,
+                   row_number() OVER (
+                       PARTITION BY a.recipient_key
+                       ORDER BY a.award_amount DESC NULLS LAST
+                   ) AS rk,
+                   c.n
+            FROM awards a
+            JOIN counts c USING (recipient_key)
+        )
+        SELECT generated_internal_id, award_id, recipient_name
+        FROM ranked
+        WHERE n <= 120
+           OR rk <= 40
+           OR generated_internal_id IN (
+                SELECT generated_internal_id FROM document_award_links
+                WHERE generated_internal_id IS NOT NULL
+           )
+        """
+    ).fetchall()
+    omitted = con.execute("SELECT count(*) FROM awards").fetchone()[0] - len(award_rows)
+    con.execute(
+        "INSERT INTO source_notes VALUES (?, ?, ?)",
+        [
+            "subaward-scope",
+            "subawards",
+            (
+                "Prime-to-subrecipient lines were requested for every in-scope award when a recipient has "
+                f"120 or fewer USAID awards, otherwise for that recipient's 40 largest awards by Award Amount "
+                f"and any award whose ID appears in a USAID File. {omitted} prime award(s) were not expanded. "
+                "Subawards where a named recipient is the sub-awardee come from a separate USAspending search "
+                "and are not limited by that rule. Amounts of 0 and subaward ids of VOID are stored and omitted from the flow diagram."
+            ),
+        ],
+    )
+    print(f"[awards] fetching subaward lines for {len(award_rows)} of the loaded prime awards", flush=True)
+    for index, (generated_id, award_id, recipient_name) in enumerate(award_rows, start=1):
+        if index == 1 or index % 25 == 0:
+            print(f"[awards] subawards {index}/{len(award_rows)}", flush=True)
+        _subawards_for_prime(con, generated_id, award_id, recipient_name, refresh)
