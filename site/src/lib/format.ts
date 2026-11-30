@@ -15,6 +15,47 @@ export function formatUsd(value: unknown): string {
   }).format(number);
 }
 
+function trimFixed(text: string): string {
+  return text.replace(/\.0$/, "");
+}
+
+export function formatUsdShort(value: unknown): string {
+  const number = asNumber(value);
+  if (number === null) return "—";
+  const sign = number < 0 ? "-" : "";
+  const abs = Math.abs(number);
+  const tiers: { unit: number; suffix: string; digits: (scaled: number) => number }[] = [
+    { unit: 1e12, suffix: "T", digits: () => 1 },
+    { unit: 1e9, suffix: "B", digits: () => 1 },
+    { unit: 1e6, suffix: "M", digits: (scaled) => (scaled >= 100 ? 0 : 1) },
+    { unit: 1e3, suffix: "K", digits: (scaled) => (scaled >= 100 ? 0 : 1) },
+  ];
+  for (let index = 0; index < tiers.length; index += 1) {
+    const tier = tiers[index];
+    if (abs < tier.unit) continue;
+    const scaled = abs / tier.unit;
+    const digits = tier.digits(scaled);
+    if (Number(scaled.toFixed(digits)) >= 1000 && index > 0) {
+      const larger = tiers[index - 1];
+      const promoted = abs / larger.unit;
+      return `${sign}$${trimFixed(promoted.toFixed(larger.digits(promoted)))}${larger.suffix}`;
+    }
+    return `${sign}$${trimFixed(scaled.toFixed(digits))}${tier.suffix}`;
+  }
+  return formatUsd(number);
+}
+
+export function formatShare(part: unknown, total: unknown): string | null {
+  const numerator = asNumber(part);
+  const denominator = asNumber(total);
+  if (numerator === null || denominator === null || denominator === 0) return null;
+  const pct = (numerator / denominator) * 100;
+  if (!Number.isFinite(pct)) return null;
+  const abs = Math.abs(pct);
+  const digits = abs >= 10 ? 0 : abs >= 1 ? 1 : 2;
+  return `${pct.toFixed(digits)}%`;
+}
+
 export function formatNumber(value: unknown): string {
   const number = asNumber(value);
   if (number === null) return "—";

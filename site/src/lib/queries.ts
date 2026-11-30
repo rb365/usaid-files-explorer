@@ -727,7 +727,7 @@ export async function networkGraph() {
     JOIN mentions b ON a.doc_id = b.doc_id AND a.entity_id < b.entity_id
     JOIN chosen ca ON ca.entity_id = a.entity_id
     JOIN chosen cb ON cb.entity_id = b.entity_id
-    GROUP BY 1, 2, 3, 4, 5
+    GROUP BY a.entity_id, ca.name, ca.kind, b.entity_id, cb.name, cb.kind
     ORDER BY docs DESC
     LIMIT 180
   `);
