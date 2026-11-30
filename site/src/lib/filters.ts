@@ -8,7 +8,10 @@ export type Filters = {
   document: string;
   office: string;
   q: string;
+  note: string;
 };
+
+const NOTES = new Set(["pre2017_outlay", "obligation_gap", "negative_outlay", "subaward_exceeds", "masked"]);
 
 type SearchParams = Record<string, string | string[] | undefined>;
 
@@ -29,6 +32,7 @@ export function readFilters(params: SearchParams): Filters {
     document: one(params, "document").slice(0, 80),
     office: one(params, "office").slice(0, 180),
     q: one(params, "q").slice(0, 200),
+    note: NOTES.has(one(params, "note")) ? one(params, "note") : "",
   };
 }
 

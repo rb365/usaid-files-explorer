@@ -33,6 +33,7 @@ EXPORTS: dict[str, str] = {
     "source_notes": "SELECT * FROM source_notes",
     "subaward_fetches": "SELECT * FROM subaward_fetches",
     "obligation_checks": "SELECT * FROM obligation_checks",
+    "reconciliation": "SELECT * FROM reconciliation",
     "ingest_runs": "SELECT * FROM ingest_runs",
 }
 

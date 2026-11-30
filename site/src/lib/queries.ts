@@ -26,6 +26,7 @@ function paramsFor(filters: Filters, extra?: Record<string, string | number | nu
     awardType: filters.awardType || null,
     document: filters.document || null,
     office: filters.office || null,
+    note: filters.note || null,
     q: filters.q ? likePattern(filters.q) : null,
     ...extra,
   };
@@ -37,6 +38,7 @@ const AWARD_PREDICATE = `
   AND ($recipient IS NULL OR a.recipient_key = $recipient)
   AND ($awardType IS NULL OR a.award_type_group = $awardType)
   AND ($office IS NULL OR nullif(trim(a.awarding_office), '') = $office)
+  AND ($note IS NULL OR a.quality_flags LIKE '%' || $note || '%')
   AND ($q IS NULL OR a.recipient_name ILIKE $q ESCAPE '!' OR a.award_id ILIKE $q ESCAPE '!' OR coalesce(a.description, '') ILIKE $q ESCAPE '!')
   AND ($document IS NULL OR EXISTS (
     SELECT 1
@@ -101,11 +103,19 @@ export async function overview() {
       WHERE m.include_in_totals
     `),
     query<Record<string, unknown>>(`
-      WITH ${MATCHED}
+      WITH ${MATCHED},
+      uei_keys AS (
+        SELECT a.recipient_key
+        FROM awards a
+        JOIN matched m USING (recipient_key)
+        WHERE m.include_in_totals
+          AND a.recipient_uei IS NOT NULL
+          AND trim(a.recipient_uei) <> ''
+        GROUP BY a.recipient_key
+      )
       SELECT sum(y.aggregated_amount) AS spending_over_time
       FROM obligations_by_year y
-      JOIN matched m USING (recipient_key)
-      WHERE m.include_in_totals
+      JOIN uei_keys USING (recipient_key)
     `),
     query<Record<string, unknown>>(`
       WITH ${MATCHED}
@@ -170,7 +180,16 @@ export async function overview() {
 export async function spendingByYear(recipientKey?: string) {
   return query<Record<string, unknown>>(
     `
-    WITH ${MATCHED}
+    WITH ${MATCHED},
+    uei_keys AS (
+      SELECT a.recipient_key
+      FROM awards a
+      JOIN matched m USING (recipient_key)
+      WHERE m.include_in_totals
+        AND a.recipient_uei IS NOT NULL
+        AND trim(a.recipient_uei) <> ''
+      GROUP BY a.recipient_key
+    )
     SELECT
       y.fiscal_year,
       sum(y.aggregated_amount) AS aggregated_amount,
@@ -181,9 +200,8 @@ export async function spendingByYear(recipientKey?: string) {
       sum(y.direct_obligations) AS direct_obligations,
       sum(y.other_obligations) AS other_obligations
     FROM obligations_by_year y
-    JOIN matched m USING (recipient_key)
-    WHERE m.include_in_totals
-      AND ($recipient IS NULL OR y.recipient_key = $recipient)
+    JOIN uei_keys USING (recipient_key)
+    WHERE $recipient IS NULL OR y.recipient_key = $recipient
     GROUP BY y.fiscal_year
     ORDER BY y.fiscal_year
     `,
@@ -441,6 +459,10 @@ export async function listAwards(filters: Filters, limit = 500) {
       a.cfda_number,
       a.usaid_role,
       a.source_url,
+      a.quality_flags,
+      a.total_obligation,
+      a.subaward_counted,
+      a.base_and_all_options,
       m.confidence,
       m.method,
       m.include_in_totals
@@ -492,6 +514,54 @@ export async function listRecipients(filters: Filters, limit = 500) {
     `,
     paramsFor(filters),
   );
+}
+
+export async function dataNotes() {
+  const [flags, reconciliation, maskedSubs] = await Promise.all([
+    query<Record<string, unknown>>(`
+      WITH ${MATCHED}
+      SELECT
+        count(*) AS awards,
+        count(*) FILTER (WHERE a.quality_flags LIKE '%pre2017_outlay%') AS pre2017_outlay,
+        count(*) FILTER (WHERE a.quality_flags LIKE '%obligation_gap%') AS obligation_gap,
+        count(*) FILTER (WHERE a.quality_flags LIKE '%negative_outlay%') AS negative_outlay,
+        count(*) FILTER (WHERE a.quality_flags LIKE '%subaward_exceeds%') AS subaward_exceeds,
+        count(*) FILTER (WHERE a.quality_flags LIKE '%masked%') AS masked,
+        coalesce(sum(a.award_amount) FILTER (WHERE a.quality_flags LIKE '%pre2017_outlay%'), 0) AS pre2017_amount,
+        coalesce(sum(a.total_outlays) FILTER (WHERE a.quality_flags LIKE '%negative_outlay%'), 0) AS negative_outlay_amount,
+        coalesce(sum(a.subaward_counted) FILTER (WHERE a.quality_flags LIKE '%subaward_exceeds%'), 0) AS exceeds_subawards,
+        coalesce(sum(a.award_amount) FILTER (WHERE a.quality_flags LIKE '%subaward_exceeds%'), 0) AS exceeds_primes
+      FROM awards a
+      JOIN matched m USING (recipient_key)
+      WHERE m.include_in_totals
+    `),
+    query<Record<string, unknown>>(`
+      SELECT
+        scope, recipient_key, recipient_name, metric,
+        explorer_amount, usaspending_amount, difference, difference_pct,
+        within_tolerance, reason
+      FROM reconciliation
+      ORDER BY
+        CASE scope WHEN 'overview' THEN 0 ELSE 1 END,
+        recipient_name,
+        metric
+    `),
+    query<Record<string, unknown>>(`
+      SELECT
+        count(*) AS lines,
+        count(*) FILTER (WHERE counts_in_total) AS counted_lines,
+        coalesce(sum(amount) FILTER (WHERE counts_in_total), 0) AS counted_amount
+      FROM subawards
+      WHERE source = 'prime_award_subawards'
+        AND (
+          upper(subrecipient_name) LIKE '%MISCELLANEOUS FOREIGN AWARDEE%'
+          OR upper(subrecipient_name) LIKE '%DOMESTIC AWARDEE%'
+          OR upper(subrecipient_name) LIKE '%FOREIGN AWARDEES (UNDISCLOSED)%'
+          OR upper(subrecipient_name) LIKE '%MULTIPLE RECIPIENTS%'
+        )
+    `),
+  ]);
+  return { flags: flags[0] ?? {}, reconciliation, maskedSubs: maskedSubs[0] ?? {} };
 }
 
 export async function awardingOffices() {
@@ -604,7 +674,7 @@ export async function recipientProfile(recipientKey: string) {
     { key: recipientKey },
   );
   if (!matches.length) return null;
-  const [awards, spending, outgoing, incoming, mentions, amounts, yearly, outgoingTotals] = await Promise.all([
+  const [awards, spending, outgoing, incoming, mentions, amounts, yearly, outgoingTotals, siblings] = await Promise.all([
     query<Record<string, unknown>>(
       `
       SELECT * FROM awards
@@ -695,6 +765,29 @@ export async function recipientProfile(recipientKey: string) {
       `,
       { key: recipientKey },
     ),
+    query<Record<string, unknown>>(
+      `
+      WITH keys AS (
+          SELECT recipient_key
+          FROM entity_matches
+          WHERE include_in_totals
+            AND entity_id IN (
+              SELECT entity_id FROM entity_matches WHERE recipient_key = $key
+            )
+      )
+      SELECT
+          a.recipient_key,
+          arg_max(a.recipient_name, a.award_amount) AS recipient_name,
+          arg_max(a.recipient_uei, a.award_amount) AS recipient_uei,
+          sum(a.award_amount) AS award_amount,
+          count(*) AS awards
+      FROM awards a
+      JOIN keys USING (recipient_key)
+      GROUP BY a.recipient_key
+      ORDER BY award_amount DESC NULLS LAST
+      `,
+      { key: recipientKey },
+    ),
   ]);
   return {
     matches,
@@ -706,6 +799,7 @@ export async function recipientProfile(recipientKey: string) {
     amounts,
     yearly,
     outgoingTotals: outgoingTotals[0] ?? {},
+    siblings,
   };
 }
 

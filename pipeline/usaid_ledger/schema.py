@@ -150,7 +150,17 @@ CREATE TABLE IF NOT EXISTS awards (
     cfda_number VARCHAR,
     usaid_role VARCHAR,
     query_id VARCHAR,
-    source_url VARCHAR
+    source_url VARCHAR,
+    total_obligation DOUBLE,
+    detail_total_outlay DOUBLE,
+    total_subaward_amount DOUBLE,
+    detail_subaward_count INTEGER,
+    base_and_all_options DOUBLE,
+    date_signed DATE,
+    parent_uei VARCHAR,
+    parent_recipient_name VARCHAR,
+    quality_flags VARCHAR,
+    subaward_counted DOUBLE
 );
 
 CREATE TABLE IF NOT EXISTS subawards (
@@ -218,6 +228,20 @@ CREATE TABLE IF NOT EXISTS subaward_fetches (
     pages_fetched INTEGER,
     complete BOOLEAN,
     note VARCHAR
+);
+
+CREATE TABLE IF NOT EXISTS reconciliation (
+    row_id VARCHAR PRIMARY KEY,
+    scope VARCHAR,
+    recipient_key VARCHAR,
+    recipient_name VARCHAR,
+    metric VARCHAR,
+    explorer_amount DOUBLE,
+    usaspending_amount DOUBLE,
+    difference DOUBLE,
+    difference_pct DOUBLE,
+    within_tolerance BOOLEAN,
+    reason VARCHAR
 );
 
 CREATE TABLE IF NOT EXISTS obligation_checks (

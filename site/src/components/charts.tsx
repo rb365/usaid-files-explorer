@@ -53,6 +53,7 @@ type DrawnLink = {
   labelX: number;
   labelY: number;
   pillWidth: number;
+  showLabel: boolean;
 };
 
 function layoutSankey(nodes: GraphNode[], links: GraphLink[], cssWidth: number) {
@@ -133,7 +134,12 @@ function layoutSankey(nodes: GraphNode[], links: GraphLink[], cssWidth: number) 
       previousBottom = node.labelY + labelHeight / 2;
     }
   }
-  const occupied: { x: number; y: number }[] = [];
+  const largestInto = new Map<string, number>();
+  for (const link of graph.links as Link[]) {
+    const target = String((link.target as Node).id);
+    largestInto.set(target, Math.max(largestInto.get(target) ?? 0, link.value));
+  }
+  const occupied: { x: number; y: number; w: number }[] = [];
   const drawnLinks: DrawnLink[] = (graph.links as Link[]).map((link, index) => {
     const source = link.source as Node;
     const target = link.target as Node;
@@ -147,14 +153,14 @@ function layoutSankey(nodes: GraphNode[], links: GraphLink[], cssWidth: number) 
       gapRight - pillWidth / 2 - 2 > gapLeft + pillWidth / 2
         ? gapRight - pillWidth / 2 - 2
         : ((source.x1 ?? 0) + (target.x0 ?? 0)) / 2;
-    let labelY = ((link.y0 ?? 0) + (link.y1 ?? 0)) / 2;
-    for (let attempt = 0; attempt < 8; attempt += 1) {
-      const hit = occupied.some((item) => Math.abs(item.x - labelX) < pillWidth && Math.abs(item.y - labelY) < 15);
-      if (!hit) break;
-      labelY += 14;
-    }
-    labelY = Math.min(height - 12, Math.max(12, labelY));
-    occupied.push({ x: labelX, y: labelY });
+    const labelY = Math.min(height - 12, Math.max(12, ((link.y0 ?? 0) + (link.y1 ?? 0)) / 2));
+    const targetId = String(target.id);
+    const worthShowing = value >= total * 0.012 || value === largestInto.get(targetId);
+    const collides = occupied.some(
+      (item) => Math.abs(item.x - labelX) < (item.w + pillWidth) / 2 && Math.abs(item.y - labelY) < 16,
+    );
+    const showLabel = worthShowing && !collides && gapRight - gapLeft > pillWidth * 0.55;
+    if (showLabel) occupied.push({ x: labelX, y: labelY, w: pillWidth });
     return {
       key: `${source.id}-${target.id}-${index}`,
       d: path(link) ?? "",
@@ -165,6 +171,7 @@ function layoutSankey(nodes: GraphNode[], links: GraphLink[], cssWidth: number) 
       labelX,
       labelY,
       pillWidth,
+      showLabel,
     };
   });
   return { layoutWidth, height, drawnNodes, drawnLinks, total };
@@ -245,7 +252,7 @@ export function SankeyChart({ nodes, links }: { nodes: GraphNode[]; links: Graph
             <title>{node.lines.join("\n")}</title>
           </rect>
         ))}
-        {model.drawnLinks.map((link) => (
+        {model.drawnLinks.filter((link) => link.showLabel).map((link) => (
           <g key={`${link.key}-label`} onPointerEnter={(event) => showTip(event, link.lines)} onPointerMove={(event) => showTip(event, link.lines)}>
             <rect
               x={link.labelX - link.pillWidth / 2}

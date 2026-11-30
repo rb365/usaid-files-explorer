@@ -108,3 +108,29 @@ export function likePattern(term: string): string {
   const escaped = term.replace(/[!%_]/g, (character) => `!${character}`);
   return `%${escaped}%`;
 }
+
+const FLAG_LABELS: Record<string, string> = {
+  pre2017_outlay: "Pre-2017 outlays incomplete",
+  obligation_gap: "Award Amount differs from obligation",
+  negative_outlay: "Negative outlay",
+  subaward_exceeds: "Subawards exceed the prime",
+  masked: "Masked recipient",
+};
+
+export function qualityFlagLabels(flags: unknown): string[] {
+  if (!flags || typeof flags !== "string") return [];
+  return flags
+    .split(",")
+    .map((flag) => FLAG_LABELS[flag] ?? flag)
+    .filter(Boolean);
+}
+
+export function maskedRecipient(name: unknown): boolean {
+  const text = String(name ?? "").toUpperCase();
+  return (
+    text.includes("MISCELLANEOUS FOREIGN AWARDEE") ||
+    text.includes("DOMESTIC AWARDEE") ||
+    text.includes("FOREIGN AWARDEES (UNDISCLOSED)") ||
+    text.includes("MULTIPLE RECIPIENTS")
+  );
+}

@@ -4,7 +4,7 @@ import { FilterBar } from "../components/filters";
 import { Failure, Loading } from "../components/shell";
 import { CsvButton, MatchBadge, Table, Td, Th } from "../components/ui";
 import { readFilters } from "../lib/filters";
-import { asNumber, formatNumber, formatUsd, formatWhen, usaspendingRecipient } from "../lib/format";
+import { asNumber, formatNumber, formatUsd, formatWhen, maskedRecipient, qualityFlagLabels, usaspendingRecipient } from "../lib/format";
 import { filterOptions, listRecipients, recipientProfile } from "../lib/queries";
 import { useAsync } from "../lib/use-async";
 
@@ -98,6 +98,33 @@ export function RecipientPage() {
             USAspending recipient {String(uei)}
           </a>
         ) : null}
+        {profile.siblings.length > 1 ? (
+          <div className="mt-3 max-w-3xl rounded-lg border border-border bg-card px-3 py-2">
+            <p>
+              This file name matches {formatNumber(profile.siblings.length)} USAspending registrations. Each UEI is listed on its own, and each is included in the overview. Together they are {formatUsd(profile.siblings.reduce((sum, row) => sum + (asNumber(row.award_amount) ?? 0), 0))}.
+            </p>
+            <ul className="mt-2 flex flex-col gap-1">
+              {profile.siblings.map((row) => (
+                <li key={String(row.recipient_key)}>
+                  <Link to={`/recipients/${encodeURIComponent(String(row.recipient_key))}`} className="underline-offset-4 hover:underline">
+                    {String(row.recipient_name)}
+                  </Link>
+                  {" · "}
+                  {row.recipient_uei ? `UEI ${String(row.recipient_uei)}` : "no UEI on the award"}
+                  {" · "}
+                  {formatUsd(row.award_amount)}
+                  {" · "}
+                  {formatNumber(row.awards)} awards
+                </li>
+              ))}
+            </ul>
+            {profile.siblings.some((row) => String(row.recipient_uei) === "HHNXTKC5P8N9") ? (
+              <p className="mt-2 text-muted-foreground">
+                Family Health International (FHI), UEI HHNXTKC5P8N9, stays on its own row. USAspending lists that exact name as an alternate name on UEI VRAASTY11EA3, and the SAM parent path for HHNXTKC5P8N9 is VRAASTY11EA3. The dollars stay on the UEI that received them. The combined figure above is the two registrations together.
+              </p>
+            ) : null}
+          </div>
+        ) : null}
         {!included ? (
           <p className="mt-3 rounded-md bg-[#f6e6e1] px-3 py-2 text-sm text-[#8d3f2b]">This match is stored as a candidate and is excluded from overview totals.</p>
         ) : null}
@@ -136,6 +163,7 @@ export function RecipientPage() {
               <Th>Awarding office</Th>
               <Th>FY</Th>
               <Th>Place</Th>
+              <Th>Notes</Th>
             </tr>
           </thead>
           <tbody>
@@ -152,6 +180,7 @@ export function RecipientPage() {
                 <Td>{String(award.awarding_office ?? "—")}</Td>
                 <Td>{award.fiscal_year ? String(award.fiscal_year) : "—"}</Td>
                 <Td>{String(award.place_country_name ?? "—")}</Td>
+                <Td>{qualityFlagLabels(award.quality_flags).join("; ") || "—"}</Td>
               </tr>
             ))}
           </tbody>
@@ -219,6 +248,10 @@ function dedupeLabel(status: unknown): string {
       return "Exact duplicate";
     case "excluded":
       return "Omitted";
+    case "ignored_zero":
+      return "Zero report";
+    case "subrecipient_search":
+      return "Subrecipient search";
     default:
       return "—";
   }
@@ -248,7 +281,7 @@ function SubawardList({
       </div>
       {showCompare ? (
         <p className="text-xs leading-5 text-muted-foreground">
-          Positive lines sum to {formatUsd(rawAmount)} as filed ({formatNumber(rawLines)} lines) and {formatUsd(dedupedAmount)} after keeping the latest report for each subaward number and subrecipient, then dropping an exact duplicate ({formatNumber(dedupedLines)} lines). The table lists the largest stored lines, including reports that are not counted.
+          Positive lines sum to {formatUsd(rawAmount)} as filed ({formatNumber(rawLines)} lines) and {formatUsd(dedupedAmount)} after the cumulative-or-incremental rule ({formatNumber(dedupedLines)} lines). A later report replaces the total when it restates it. A smaller or negative amount is added. A zero does not erase the subaward. The table lists the largest stored lines, including reports that are not counted.
         </p>
       ) : null}
       {!rows.length ? <p className="text-sm text-muted-foreground">No rows in this set.</p> : null}
@@ -266,7 +299,10 @@ function SubawardList({
           <tbody>
             {rows.map((row, index) => (
               <tr key={index}>
-                <Td>{String(row.subrecipient_name ?? "—")}</Td>
+                <Td>
+                  {String(row.subrecipient_name ?? "—")}
+                  {maskedRecipient(row.subrecipient_name) ? " · masked" : ""}
+                </Td>
                 <Td>{formatUsd(row.amount)}</Td>
                 <Td>{formatWhen(row.action_date)}</Td>
                 <Td>{String(row.subaward_id ?? "—")}</Td>

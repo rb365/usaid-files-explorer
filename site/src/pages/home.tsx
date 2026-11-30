@@ -49,7 +49,7 @@ export function HomePage() {
           <h2 className="text-sm font-medium">spending_over_time</h2>
           <p className="font-heading text-3xl">{formatUsd(overTime)}</p>
           <p className="mt-2 text-xs leading-5 text-muted-foreground">
-            Sum of aggregated_amount from USAspending spending_over_time for the same matched recipients, awarding agency USAID.
+            Sum of aggregated_amount from USAspending spending_over_time for matched recipients that have a UEI. The search is that UEI, awarding agency USAID, from October 1, 2007 through September 30, 2026. Award Amount is the current lifetime obligation, so the two totals are not the same number.
             {differ ? " This total differs from the Award Amount sum. Both figures are shown as returned." : ""}
           </p>
         </article>
@@ -57,7 +57,7 @@ export function HomePage() {
       <section className="rounded-xl bg-card p-4 ring-1 ring-foreground/10">
         <h2 className="text-sm font-medium">Subawards, as filed and counted once</h2>
         <p className="mt-2 text-sm leading-6">
-          Positive prime-subaward lines sum to {formatUsd(data.subawardTotals.raw_amount)} as filed ({formatNumber(data.subawardTotals.raw_lines)} lines). Counting each subaward once — the latest report for a subaward number and subrecipient, then an exact duplicate removed — the total is {formatUsd(data.subawardTotals.deduped_amount)} ({formatNumber(data.subawardTotals.deduped_lines)} lines). The flow diagram uses the counted total.
+          Positive prime-subaward lines sum to {formatUsd(data.subawardTotals.raw_amount)} as filed ({formatNumber(data.subawardTotals.raw_lines)} lines). Counting each subaward once — a later report replaces the total when it restates it, a smaller or negative amount is added, a zero does not erase it, and an exact duplicate is dropped — the total is {formatUsd(data.subawardTotals.deduped_amount)} ({formatNumber(data.subawardTotals.deduped_lines)} lines). The flow diagram uses the counted total. The comparison with USAspending is on the data notes page.
         </p>
       </section>
       <section className="flex flex-col gap-3">
@@ -164,7 +164,7 @@ export function HomePage() {
       <section className="flex flex-col gap-3">
         <h2 className="font-heading text-2xl">Agency, recipient, subrecipient</h2>
         <p className="text-xs leading-5 text-muted-foreground">
-          Links into a recipient are that recipient&apos;s Award Amount. The diagram draws the 12 largest awarding offices among those recipients and groups the rest as Other awarding offices. The table above lists offices for every matched award. Links out to a subrecipient are counted subaward amounts: the latest report for each subaward number and subrecipient, excluding VOID ids, amounts of zero, older reports, and exact duplicates ({formatNumber(flow.omittedLines)} zero or VOID lines, {formatUsd(flow.omittedAmount)}). The other-recipients node is the exact sum of Award Amount outside the {formatNumber(flow.topCount)} largest recipients ({formatNumber(flow.otherPrimeCount)} recipients). A remainder is Award Amount minus the counted subaward lines, and only when every subaward page for that recipient finished and no VOID line had a positive amount.
+          Links into a recipient are that recipient&apos;s Award Amount. The diagram draws the 12 largest awarding offices among those recipients and groups the rest as Other awarding offices. The table above lists offices for every matched award. Links out to a subrecipient are counted subaward amounts. Dollar labels are drawn on the larger links; smaller links keep the amount on hover so the labels do not stack. Omitted from the counted links: zero or VOID lines ({formatNumber(flow.omittedLines)} lines, {formatUsd(flow.omittedAmount)}). The other-recipients node is the exact sum of Award Amount outside the {formatNumber(flow.topCount)} largest recipients ({formatNumber(flow.otherPrimeCount)} recipients). A remainder is Award Amount minus the counted subaward lines, and only when every subaward page for that recipient finished and no VOID line had a positive amount.
           {flow.incomplete ? ` ${formatNumber(flow.incomplete)} large recipients were not given a remainder because their subaward pull was incomplete.` : ""}
           {flow.unbalanced ? ` ${formatNumber(flow.unbalanced)} recipients had subaward lines totaling more than Award Amount, so no remainder was drawn.` : ""}
         </p>

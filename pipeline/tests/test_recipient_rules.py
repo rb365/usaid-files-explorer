@@ -6,7 +6,7 @@ import unittest
 
 import duckdb
 
-from usaid_ledger.awards import _pattern_accepts, apply_subaward_dedupe
+from usaid_ledger.awards import _name_accepted, _pattern_accepts, apply_subaward_dedupe, fold_org_name
 from usaid_ledger.gazetteer import ORGANIZATIONS
 import re
 
@@ -36,8 +36,53 @@ class RecipientRules(unittest.TestCase):
         self.assertTrue(accepts("freedom-house", "FREEDOM HOUSE, INC."))
         self.assertFalse(accepts("google", "GOOGLE PUBLIC SECTOR LLC"))
         self.assertTrue(accepts("google", "GOOGLE LLC"))
-        self.assertFalse(accepts("fhi360", "FAMILY HEALTH INTERNATIONAL (FHI)"))
+        self.assertTrue(accepts("fhi360", "FAMILY HEALTH INTERNATIONAL (FHI)"))
         self.assertTrue(accepts("fhi360", "FAMILY HEALTH INTERNATIONAL"))
+        self.assertFalse(accepts("fhi360", "FHI SOLUTIONS, LLC"))
+
+    def test_ampersand_and_punctuation_fold_into_the_same_name(self):
+        self.assertTrue(accepts("cepps", "CONSORTIUM FOR ELECTIONS & POLITICAL PROCESS STRENGTHENING"))
+        self.assertTrue(accepts("cepps", "CONSORTIUM FOR ELECTIONS AND POLITICAL PROCESS STRENGTHENING"))
+        self.assertFalse(accepts("cepps", "CEPPS"))
+        self.assertTrue(accepts("icnl", "INTERNATIONAL CENTER FOR NOT FOR PROFIT LAW"))
+        self.assertTrue(accepts("icnl", "INTERNATIONAL CENTER FOR NOT-FOR-PROFIT LAW, INC."))
+        self.assertEqual(fold_org_name("The Johns Hopkins University"), "JOHNS HOPKINS UNIVERSITY")
+        self.assertEqual(fold_org_name("THE JOHNS HOPKINS UNIVERSITY"), fold_org_name("Johns Hopkins University"))
+        self.assertTrue(
+            _name_accepted(
+                {"name": "Johns Hopkins University", "recipient_patterns": []},
+                [],
+                "THE JOHNS HOPKINS UNIVERSITY",
+            )
+        )
+        self.assertFalse(
+            _name_accepted(
+                {"name": "Johns Hopkins University", "recipient_patterns": []},
+                [],
+                "JOHNS HOPKINS HEALTH SYSTEM",
+            )
+        )
+        self.assertFalse(
+            _name_accepted(
+                {"name": "Carnegie Corporation", "recipient_patterns": []},
+                [],
+                "THE CARNEGIE LLC",
+            )
+        )
+        self.assertTrue(
+            _name_accepted(
+                {"name": "Guardian Foundation", "recipient_patterns": []},
+                [],
+                "GUARDIAN FOUNDATION INC",
+            )
+        )
+        self.assertTrue(
+            _name_accepted(
+                {"name": "Johns Hopkins University", "recipient_patterns": []},
+                [],
+                "JOHNS HOPKINS UNIVERSITY (JHU)",
+            )
+        )
 
 
 class SubawardDedupe(unittest.TestCase):
@@ -72,6 +117,10 @@ class SubawardDedupe(unittest.TestCase):
             ("copy-a", "p4", "AID1", "PRIME", "SUB-9", "SAME ORG", 50.0, "2022-01-01", "IDENTICAL SCOPE", "prime_award_subawards", None, None),
             ("copy-b", "p4", "AID1", "PRIME", "SUB-10", "Same Org", 50.0, "2022-01-01", "IDENTICAL SCOPE", "prime_award_subawards", None, None),
             ("void", "p1", "AID620A1100002", "FHI", "VOID", "SOMEONE", 10.0, "2020-01-01", "void", "prime_award_subawards", None, None),
+            ("pact", "p5", "72044218LA00001", "FH", "18-H3A002-01", "PACT, INC.", 14492858.59, "2018-11-15", "PROMOTING", "prime_award_subawards", None, None),
+            ("pact-zero", "p5", "72044218LA00001", "FH", "18-H3A002-01", "PACT, INC.", 0.0, "2023-06-15", "PROMOTING", "prime_award_subawards", None, None),
+            ("plan", "p6", "AID613A1500009", "FHI", "1059.0017", "PLAN INTERNATIONAL USA, INC.", 6106515.0, "2015-10-01", "PLAN", "prime_award_subawards", None, None),
+            ("plan-neg", "p6", "AID613A1500009", "FHI", "1059.0017", "PLAN INTERNATIONAL USA, INC.", -4880088.0, "2018-04-04", "PLAN", "prime_award_subawards", None, None),
         ]
         con.executemany("INSERT INTO subawards VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
         apply_subaward_dedupe(con)
@@ -86,6 +135,14 @@ class SubawardDedupe(unittest.TestCase):
         self.assertEqual({counted["bac-a"], counted["bac-b"]}, {"counted", "exact_duplicate"})
         self.assertEqual({counted["copy-a"], counted["copy-b"]}, {"counted", "exact_duplicate"})
         self.assertEqual(counted["void"], "excluded")
+        self.assertEqual(counted["pact"], "counted")
+        self.assertEqual(counted["pact-zero"], "ignored_zero")
+        self.assertEqual(counted["plan"], "counted")
+        self.assertEqual(counted["plan-neg"], "counted")
+        plan = con.execute(
+            "SELECT sum(amount) FROM subawards WHERE subaward_key IN ('plan', 'plan-neg') AND counts_in_total"
+        ).fetchone()[0]
+        self.assertEqual(plan, 6106515.0 - 4880088.0)
         total = con.execute(
             "SELECT sum(amount) FROM subawards WHERE prime_award_id = 'AID615A1600011' AND counts_in_total"
         ).fetchone()[0]
