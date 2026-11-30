@@ -40,6 +40,10 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 
+# static site build
+/site/node_modules/
+/site/dist/
+
 # ingest output and downloaded records
 /data/
 __pycache__/

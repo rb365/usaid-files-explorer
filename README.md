@@ -1,21 +1,62 @@
 # USAID Files ledger
 
-A local reading aid for the November 24, 2026 [USAID Files](https://www.usaid.gov/) release and the USAspending award records of organizations named in those files.
+A reading aid for the November 24, 2026 [USAID Files](https://www.usaid.gov/) release and the USAspending award records of organizations named in those files.
+
+The public site is [https://rb365.github.io/usaid-files-explorer/](https://rb365.github.io/usaid-files-explorer/). It loads compressed Parquet tables in the browser with **DuckDB-WASM 1.33.1-dev57.0**. npm `latest` for `@duckdb/duckdb-wasm` is still on the 1.33 line; there is no published 2.x WASM build. The tables themselves were written by DuckDB **2.0.1**. The source PDFs are not on Pages. Each document links to its `usaid.gov` URL.
+
+## Public site: sources, method, and refresh
+
+### Sources
+
+- The file index and files are the November 24, 2026 USAID Files release at [https://www.usaid.gov/](https://www.usaid.gov/). This run stored 248 records (242 PDFs, 3 spreadsheets, 3 videos). The publisher also links a ZIP of the full set. The pipeline downloads each linked file and checks the SHA-256 prefix in the filename. The public site does not redistribute those files.
+- Prime awards, outlays, fiscal-year aggregates, and subawards come from the USAspending API for the agency name “Agency for International Development”, from 2007-10-01 through 2026-09-30. That start date is the earliest date the award search accepts. An award is included once whether USAID is the awarding agency, the funding agency, or both.
+- ForeignAssistance.gov did not return a recipient-level extract. Nothing from that site is in the totals.
+
+The files are memos, emails, briefings, spreadsheets, and videos. They are not a spending ledger. A file that names an organization is not a statement that an award funded the activity described in the file.
+
+### Match confidence
+
+A recipient is included in the money totals only when a name in the files matches a USAspending recipient at confidence **0.85 or higher**. The badge on each row is that match, not a claim about the purpose of the award.
+
+| Confidence | Rule |
+| --- | --- |
+| 1.00 | An award id or UEI from the award table appears on a page |
+| 0.95 | The normalized legal name is the same |
+| 0.90 | An organization found by a legal-suffix pattern, and only when the normalized names are equal |
+| 0.85 | A curated alias, such as an acronym, or Facebook beside Meta Platforms |
+
+Different UEIs are not merged. Google’s pattern does not include Google Ireland, and YouTube is not rolled into Google. Fuzzy matches are not loaded. Award Amount on the overview is the sum of the USAspending `Award Amount` field. `spending_over_time` is stored separately and is not forced to equal that sum. Dollars printed in a document stay on the page where they were read.
+
+### Limitations
+
+- Many files contain no dollar amount. Correspondence does not become an obligation.
+- Global Disinformation Index, YouTube, IREX, and Alphabet had no USAspending recipient under these name rules, so they are not in the money totals.
+- Awarding Office is empty on the awards in this pull, so the flow diagram has no bureau. It does not invent one.
+- Subaward lines were requested for 608 of 2,085 prime awards, and those requests finished. Recipients with more than 120 awards were limited to the 40 largest plus any award id printed in a file. The diagram does not draw a remainder for those recipients.
+- The three videos are catalogued and not transcribed. The text layer of this release contained no literal redaction marker. Black boxes were not reconstructed, including by OCR.
+- On the eight largest awards, Award Amount matched award-detail `total_obligation` eight times. Total Outlays matched `total_outlay` seven times. One contract has Total Outlays `0` in the search result and no `total_outlay` on the detail record.
+- The published Parquet is one ZSTD file per table, about 3.5 MB in total. Each file is far under the 100 MB Pages limit. The built site is about 80 MB because it includes the DuckDB-WASM binaries.
+
+### Refresh when a new batch is published
+
+From a machine that can run the Python pipeline and has the local database:
+
+```bash
+PYTHONPATH=pipeline python3 -m usaid_ledger
+PYTHONPATH=pipeline python3 -m usaid_ledger.export_pages
+```
+
+The first command rebuilds `data/ledger.duckdb` from the current index. Files whose SHA-256 still matches the prefix in the filename are not downloaded again. USAspending responses are cached unless you pass `--refresh-awards`. The second command rewrites `site/public/data/*.parquet` and `manifest.json`, omitting local file paths and the request log. Commit those Parquet files and push `main`. The Pages workflow builds `site/` and deploys the result. It does not re-download the USAID files.
 
 The files are memos, emails, briefings, spreadsheets, and webinar videos. They are not a spending ledger. Obligation and outlay figures in the app are copied from USAspending fields. Dollar amounts printed in a document stay attached to the page they were read from, and they are not added to award totals. Entity matches are labeled `matched` with a confidence score. Redaction markers are kept as written.
 
-## Why a server, not DuckDB-WASM
+## Local server and the public site
 
 Ingest cannot run in the browser. It downloads the release, extracts PDF text, OCRs pages that have no text layer, pages through the USAspending API, and resolves recipient names. Those steps need a filesystem, a long-running process, and Tesseract.
 
-The query path uses the same engine and the same file. The number on the screen is the number in `data/ledger.duckdb`, not a second copy loaded into a different build. The SQL console is that file opened read-only, with `enable_external_access` off, so a statement cannot read arbitrary files.
+The local Next.js app queries `data/ledger.duckdb` with `@duckdb/node-api@2.0.1-r.1`, opened read-only and with `enable_external_access` off. Python ingest uses `duckdb==2.0.1`.
 
-DuckDB 2.0.1 is the library in this app:
-
-- Python package `duckdb==2.0.1` for ingest
-- `@duckdb/node-api@2.0.1-r.1` (bindings `2.0.1-r.1`) for the Next.js server
-
-DuckDB-WASM’s repository describes a build based on DuckDB 2.0.1, and the project docs list 2.0.1 for the Wasm client. The npm `latest` tag of `@duckdb/duckdb-wasm` is still on the 1.33 line. The `next` tag is a development build. This app does not use that package.
+GitHub Pages cannot run that server. The public site is the Vite app in `site/`. It queries the committed Parquet with DuckDB-WASM 1.33.1-dev57.0. That is the npm `latest` tag. No 2.x WASM package is published. The SQL console on Pages is still one read-only statement, and file-reading functions are refused.
 
 ## Run it
 

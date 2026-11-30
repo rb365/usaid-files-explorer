@@ -1,0 +1,182 @@
+import { Link } from "react-router-dom";
+import { SankeyChart, TimeChart } from "../components/charts";
+import { Failure, Loading } from "../components/shell";
+import { CsvButton, MatchBadge, Table, Td, Th } from "../components/ui";
+import { asNumber, formatNumber, formatUsd, usaspendingRecipient } from "../lib/format";
+import { overview, sankeyGraph, spendingByYear } from "../lib/queries";
+import { useAsync } from "../lib/use-async";
+
+export function HomePage() {
+  const state = useAsync(async () => {
+    const [data, series, flow] = await Promise.all([overview(), spendingByYear(), sankeyGraph()]);
+    return { data, series, flow };
+  }, []);
+  if (state.loading) return <Loading />;
+  if (state.error || !state.data) return <Failure message={state.error ?? "The overview could not be loaded."} />;
+  const { data, series, flow } = state.data;
+  const obligations = asNumber(data.totals.obligations);
+  const overTime = asNumber(data.timeTotals.spending_over_time);
+  const differ = obligations !== null && overTime !== null && Math.abs(obligations - overTime) > 0.5;
+  return (
+    <div className="flex flex-col gap-8">
+      <section className="flex flex-col gap-3">
+        <p className="text-xs tracking-[0.14em] text-muted-foreground uppercase">Public records</p>
+        <h1 className="max-w-3xl font-heading text-4xl leading-tight">Follow cited USAID obligations next to the files that name the recipient.</h1>
+        <p className="max-w-3xl text-sm leading-6">
+          The November 24, 2026 USAID Files release is a set of memos, emails, briefings, spreadsheets, and videos. Obligation and outlay totals on this page are sums of USAspending fields for recipients matched to a name in those files. A file mentioning a recipient is not a statement that the award funded the activity in the file.
+        </p>
+        <details className="max-w-3xl rounded-lg border border-border bg-card px-3 py-2 text-sm">
+          <summary className="cursor-pointer">How these totals are built</summary>
+          <p className="mt-2 text-muted-foreground">
+            Award Amount is the field returned by USAspending spending_by_award. On the {formatNumber(data.checks.checked)} largest awards in this database, it matched award-detail total_obligation {formatNumber(data.checks.amount_matches)} times. Total Outlays matched total_outlay {formatNumber(data.checks.outlay_matches)} times. spending_over_time is a different API aggregate. Dollars printed inside a file are listed on the document and are not added here.
+          </p>
+        </details>
+      </section>
+      <section className="grid gap-3 md:grid-cols-3">
+        <article className="rounded-xl bg-card p-4 ring-1 ring-foreground/10">
+          <h2 className="text-sm font-medium">Award Amount</h2>
+          <p className="font-heading text-3xl">{formatUsd(obligations)}</p>
+          <p className="mt-2 text-xs leading-5 text-muted-foreground">
+            Sum of Award Amount on {formatNumber(data.totals.award_count)} prime awards to {formatNumber(data.totals.recipient_count)} matched recipients. Each award is counted once.
+          </p>
+        </article>
+        <article className="rounded-xl bg-card p-4 ring-1 ring-foreground/10">
+          <h2 className="text-sm font-medium">Total Outlays</h2>
+          <p className="font-heading text-3xl">{formatUsd(data.totals.outlays)}</p>
+          <p className="mt-2 text-xs leading-5 text-muted-foreground">Sum of the USAspending Total Outlays field on the same awards. Outlays are not obligations.</p>
+        </article>
+        <article className="rounded-xl bg-card p-4 ring-1 ring-foreground/10">
+          <h2 className="text-sm font-medium">spending_over_time</h2>
+          <p className="font-heading text-3xl">{formatUsd(overTime)}</p>
+          <p className="mt-2 text-xs leading-5 text-muted-foreground">
+            Sum of aggregated_amount from USAspending spending_over_time for the same matched recipients, awarding agency USAID.
+            {differ ? " This total differs from the Award Amount sum. Both figures are shown as returned." : ""}
+          </p>
+        </article>
+      </section>
+      <section className="flex flex-col gap-3">
+        <div className="flex flex-wrap items-end justify-between gap-2">
+          <h2 className="font-heading text-2xl">Matched recipients by Award Amount</h2>
+          <CsvButton filename="recipients.csv" rows={data.top} />
+        </div>
+        <p className="text-xs text-muted-foreground">Included when the match confidence is at least 0.85. The badge is the match method, not a claim about the purpose of the award.</p>
+        <ul className="flex flex-col gap-3 md:hidden">
+          {data.top.map((row) => {
+            const ueiLink = usaspendingRecipient(row.recipient_uei);
+            return (
+              <li key={String(row.recipient_key)} className="rounded-xl bg-card p-4 ring-1 ring-foreground/10">
+                <Link to={`/recipients/${encodeURIComponent(String(row.recipient_key))}`} className="font-medium underline-offset-4 hover:underline">
+                  {String(row.recipient_name)}
+                </Link>
+                {ueiLink ? (
+                  <a href={ueiLink} className="mt-1 block text-xs text-primary underline-offset-4 hover:underline">
+                    USAspending UEI {String(row.recipient_uei)}
+                  </a>
+                ) : null}
+                <p className="mt-2 text-sm">Award Amount {formatUsd(row.obligations)}</p>
+                <p className="text-sm">Total Outlays {formatUsd(row.outlays)}</p>
+                <p className="text-sm">{formatNumber(row.award_count)} awards</p>
+                <div className="mt-2">
+                  <MatchBadge confidence={row.confidence} method={row.method} />
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+        <div className="hidden md:block">
+          <Table>
+            <thead>
+              <tr>
+                <Th>Recipient</Th>
+                <Th>Award Amount</Th>
+                <Th>Total Outlays</Th>
+                <Th>Awards</Th>
+                <Th>Match</Th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.top.map((row) => {
+                const ueiLink = usaspendingRecipient(row.recipient_uei);
+                return (
+                  <tr key={String(row.recipient_key)}>
+                    <Td>
+                      <Link to={`/recipients/${encodeURIComponent(String(row.recipient_key))}`} className="font-medium underline-offset-4 hover:underline">
+                        {String(row.recipient_name)}
+                      </Link>
+                      {ueiLink ? (
+                        <a href={ueiLink} className="mt-1 block text-xs text-primary underline-offset-4 hover:underline">
+                          USAspending UEI {String(row.recipient_uei)}
+                        </a>
+                      ) : null}
+                    </Td>
+                    <Td>{formatUsd(row.obligations)}</Td>
+                    <Td>{formatUsd(row.outlays)}</Td>
+                    <Td>{formatNumber(row.award_count)}</Td>
+                    <Td>
+                      <MatchBadge confidence={row.confidence} method={row.method} />
+                    </Td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </Table>
+        </div>
+      </section>
+      <section className="flex flex-col gap-3">
+        <h2 className="font-heading text-2xl">Agency, recipient, subrecipient</h2>
+        <p className="text-xs leading-5 text-muted-foreground">
+          Links into a recipient are that recipient&apos;s Award Amount. An awarding office is drawn only when USAspending populated Awarding Office. Links out to a subrecipient are summed subaward amounts, excluding VOID ids and amounts of zero ({formatNumber(flow.omittedLines)} omitted lines, {formatUsd(flow.omittedAmount)}). The other-recipients node is the exact sum of Award Amount outside the {formatNumber(flow.topCount)} largest recipients ({formatNumber(flow.otherPrimeCount)} recipients). A remainder is Award Amount minus summed positive subaward lines, and only when every subaward page for that recipient finished and no VOID line had a positive amount.
+          {flow.incomplete ? ` ${formatNumber(flow.incomplete)} large recipients were not given a remainder because their subaward pull was incomplete.` : ""}
+          {flow.unbalanced ? ` ${formatNumber(flow.unbalanced)} recipients had subaward lines totaling more than Award Amount, so no remainder was drawn.` : ""}
+        </p>
+        <SankeyChart nodes={flow.nodes} links={flow.links} />
+      </section>
+      <section className="flex flex-col gap-3">
+        <div className="flex items-end justify-between gap-2">
+          <h2 className="font-heading text-2xl">spending_over_time by fiscal year</h2>
+          <CsvButton filename="spending.csv" rows={series} />
+        </div>
+        <TimeChart rows={series} />
+        <Table>
+          <thead>
+            <tr>
+              <Th>Fiscal year</Th>
+              <Th>aggregated_amount</Th>
+              <Th>Grants</Th>
+              <Th>Contracts</Th>
+              <Th>IDVs</Th>
+              <Th>Other</Th>
+            </tr>
+          </thead>
+          <tbody>
+            {series.map((row) => (
+              <tr key={String(row.fiscal_year)}>
+                <Td>{String(row.fiscal_year)}</Td>
+                <Td>{formatUsd(row.aggregated_amount)}</Td>
+                <Td>{formatUsd(row.grant_obligations)}</Td>
+                <Td>{formatUsd(row.contract_obligations)}</Td>
+                <Td>{formatUsd(row.idv_obligations)}</Td>
+                <Td>{formatUsd(row.other_obligations)}</Td>
+              </tr>
+            ))}
+          </tbody>
+        </Table>
+      </section>
+      <section className="grid gap-3 md:grid-cols-4">
+        {(
+          [
+            ["Documents", data.counts.documents],
+            ["Extracted entities", data.counts.entities],
+            ["Mentions", data.counts.mentions],
+            ["Prime awards loaded", data.counts.awards],
+          ] as [string, unknown][]
+        ).map(([label, value]) => (
+          <article key={label} className="rounded-xl bg-card p-4 ring-1 ring-foreground/10">
+            <h2 className="text-sm">{label}</h2>
+            <p className="font-heading text-2xl">{formatNumber(value)}</p>
+          </article>
+        ))}
+      </section>
+    </div>
+  );
+}

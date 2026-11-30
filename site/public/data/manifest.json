@@ -1,0 +1,120 @@
+{
+  "built_with_duckdb": "v2.0.1",
+  "browser_engine": "DuckDB-WASM 1.33.1-dev57.0",
+  "compression": "zstd",
+  "bytes": 3473152,
+  "files": [
+    {
+      "name": "documents",
+      "file": "documents.parquet",
+      "rows": 248,
+      "bytes": 45740
+    },
+    {
+      "name": "pages",
+      "file": "pages.parquet",
+      "rows": 2173,
+      "bytes": 1281058
+    },
+    {
+      "name": "sheet_cells",
+      "file": "sheet_cells.parquet",
+      "rows": 741,
+      "bytes": 9840
+    },
+    {
+      "name": "entities",
+      "file": "entities.parquet",
+      "rows": 503,
+      "bytes": 10182
+    },
+    {
+      "name": "mentions",
+      "file": "mentions.parquet",
+      "rows": 16673,
+      "bytes": 1071847
+    },
+    {
+      "name": "document_amounts",
+      "file": "document_amounts.parquet",
+      "rows": 223,
+      "bytes": 30661
+    },
+    {
+      "name": "document_dates",
+      "file": "document_dates.parquet",
+      "rows": 2401,
+      "bytes": 188961
+    },
+    {
+      "name": "document_identifiers",
+      "file": "document_identifiers.parquet",
+      "rows": 300,
+      "bytes": 30094
+    },
+    {
+      "name": "entity_matches",
+      "file": "entity_matches.parquet",
+      "rows": 101,
+      "bytes": 7260
+    },
+    {
+      "name": "awards",
+      "file": "awards.parquet",
+      "rows": 2085,
+      "bytes": 169967
+    },
+    {
+      "name": "subawards",
+      "file": "subawards.parquet",
+      "rows": 11152,
+      "bytes": 593413
+    },
+    {
+      "name": "obligations_by_year",
+      "file": "obligations_by_year.parquet",
+      "rows": 1121,
+      "bytes": 9713
+    },
+    {
+      "name": "document_award_links",
+      "file": "document_award_links.parquet",
+      "rows": 154,
+      "bytes": 11226
+    },
+    {
+      "name": "source_notes",
+      "file": "source_notes.parquet",
+      "rows": 4,
+      "bytes": 2537
+    },
+    {
+      "name": "subaward_fetches",
+      "file": "subaward_fetches.parquet",
+      "rows": 608,
+      "bytes": 5387
+    },
+    {
+      "name": "obligation_checks",
+      "file": "obligation_checks.parquet",
+      "rows": 8,
+      "bytes": 1633
+    },
+    {
+      "name": "ingest_runs",
+      "file": "ingest_runs.parquet",
+      "rows": 1,
+      "bytes": 3633
+    }
+  ],
+  "index_url": "https://www.usaid.gov/",
+  "index_fetched_at": "2026-11-30T13:04:14.106254+00:00",
+  "record_count": 248,
+  "zip_url": "https://www.usaid.gov/downloads/usaid-files.zip?v=69a7f85d2acb",
+  "omitted": [
+    "source PDFs, spreadsheets, and videos",
+    "documents.local_path",
+    "award_queries (USAspending request log)",
+    "query_id columns"
+  ]
+}
